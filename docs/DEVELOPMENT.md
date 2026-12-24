@@ -14,6 +14,71 @@ Live data is the default. `cargo run --release -- --demo` selects synthetic
 fixtures; it never acts as an automatic fallback. `--sample` prints one native
 snapshot after a one-second measurement interval and exits without opening a TUI.
 
+### Blood native sample
+
+`blood/` builds the one-shot native sampler on Apple Silicon with macOS 15+,
+Clang 16+, and Blood 0.0.22 (pinned in `blood/package.blood`). It uses Blood's
+standard library, with no external Blood packages.
+
+```sh
+mkdir -p target
+(cd blood && blood build -o ../target/mactop-blood)
+./target/mactop-blood --sample
+./target/mactop-blood --sample --json
+```
+
+The default sample is indented JSON; `--json` emits the same fields on one
+line. CPU `cores` are per-core active percentages, `cpu_percent` is weighted
+by core count, and unavailable clocks are `null`. Process CPU is measured per
+logical core. Memory capacities are in bytes and swap rates in bytes per second.
+The sampler primes CPU first and uses that one-second window to prepare the
+other readings. Process CPU and swap rates use their own elapsed intervals. A
+native read failure exits with a diagnostic on stderr.
+
+`blood/darwin/` wraps Apple SDK structs, native handles, and CF objects. The core
+ordering, clock calculations, VM accounting, and process counter deltas are in
+Blood. A `Sampler` session primes and owns the native handles and counter
+baselines. Each read returns an owned snapshot. The caller chooses when to read;
+`--sample` waits for the remainder of the first CPU interval and reads once.
+Counters advance per source when read successfully. A failed read publishes no
+snapshot; a continuous caller must mark the gap and can retry on the same
+session.
+
+```sh
+cd blood
+blood test --engine native
+blood check
+blood lint
+```
+
+The native suite checks the C record layouts and CPU residency fixtures. A live
+test uses successive readings to verify process CPU against `getrusage` and
+checks recovery after a VM read failure. An embedding probe on the M5 Pro linked
+a Blood archive into Swift and joined a worker during priming. A Swift target
+linking that archive also links CoreFoundation, IOKit, and IOReport.
+
+### Blood cutover
+
+The Blood executable is an opt-in development checkpoint. Rust remains the
+production collector for both interfaces during the migration.
+
+1. Build the Blood dashboard on the same `Sampler` session as `--sample`. A
+   worker should own the session and the schedule; cadence changes do not reopen
+   handles or reset baselines. Keep stale and history-gap handling in the
+   consumer. Use the measurement definitions below and the Rust fixtures for
+   comparison. Blood deliberately keeps activity when DVFS data is unusable and
+   reports zero process CPU when either cumulative Mach CPU counter resets.
+2. Exercise the Swift C bridge with the same sampler and worker behavior. Check
+   borrowed snapshot lifetime, consecutive readings, cadence changes, errors and
+   recovery, and joined shutdown. Resolve macOS 14 compatibility before changing
+   the production build. Verify the shipped CLI's flags and decide the
+   `--sample` output contract, including `--demo --sample`, before replacing it.
+3. When both frontends pass those checks, switch them together and remove the
+   Rust collector and its adapter. Keep one implementation of the metrics and
+   one set of regression fixtures for it.
+
+### Dashboard controls
+
 | Key | Action |
 | --- | --- |
 | `p` | Toggle the dedicated process view |

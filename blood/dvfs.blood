@@ -1,0 +1,81 @@
+namespace mactop
+
+priv fn little_u32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) |
+        (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24)
+}
+
+priv fn decode_frequencies(bytes: [u8]) -> Vec<f64> {
+    if bytes.len == 0 || bytes.len % 8 != 0 { return [] }
+    let max = little_u32(bytes, bytes.len - 8)
+    let divisor = if max > 100000000 { 1000000000.0 } else { 1000000.0 }
+    let frequencies = Vec.with_capacity<f64>(bytes.len / 8)
+    let previous: u32 = 0
+    for i in 0..(bytes.len / 8) {
+        let raw = little_u32(bytes, i * 8)
+        if raw == 0 || raw < previous { return [] }
+        frequencies.push(raw.to_f64() / divisor)
+        previous = raw
+    }
+    frequencies
+}
+
+priv fn cluster_ids(bytes: [u8]) -> Option<(u32, u32)> {
+    if bytes.len % 8 != 0 { return .None }
+    // The high byte is the cluster class; the low byte is its DVFS table ID.
+    let high: i32 = -1
+    let low: i32 = -1
+    for i in 0..(bytes.len / 8) {
+        let key = bytes[i * 8 + 1].to_i32() * 256 + bytes[i * 8].to_i32()
+        if key > high {
+            low = high
+            high = key
+        } else if key != high && key > low {
+            low = key
+        }
+    }
+    if low < 0 { .None } else { .Some(((low % 256).to_u32(), (high % 256).to_u32())) }
+}
+
+priv fn dvfs_table(entry: u32, legacy: std.ffi.CStr, discovered: Option<u32>, mut buffer: [u8]) -> Vec<f64> needs { Darwin, std.mem.Arena } {
+    let len = Darwin.property_bytes(entry, legacy, mut buffer)
+    if len > 0 {
+        let table = decode_frequencies(buffer[0..len.to_u64()])
+        if !table.is_empty() { return table }
+    }
+    let .Some(id) = discovered else { return [] }
+    let key = std.ffi.CStr.from_str("voltage-states$id-sram") catch {
+        std.Malformed { .. } => return []
+    }
+    let len = Darwin.property_bytes(entry, key, mut buffer)
+    if len > 0 { decode_frequencies(buffer[0..len.to_u64()]) } else { [] }
+}
+
+priv fn dvfs_tables() -> (Vec<f64>, Vec<f64>) needs { Darwin, std.mem.Arena } {
+    let iterator = Darwin.registry_open()
+    if iterator == 0 { return ([], []) }
+    defer Darwin.registry_release(iterator)
+    let low: Vec<f64> = []
+    let high: Vec<f64> = []
+    let buffer: [u8; 4096] = [0; 4096]
+    while low.is_empty() || high.is_empty() {
+        let entry = Darwin.registry_next(iterator)
+        if entry == 0 { break }
+        defer Darwin.registry_release(entry)
+        let count = Darwin.property_bytes(entry, c"acc-clusters", mut buffer)
+        let ids: Option<(u32, u32)> = if count > 0 { cluster_ids(buffer[0..count.to_u64()]) } else { .None }
+        let choices: (Option<u32>, Option<u32>) = if ids is .Some((lo, hi)) {
+            (.Some(lo), .Some(hi))
+        } else {
+            (.None, .None)
+        }
+        let (low_id, high_id) = choices
+        if low.is_empty() {
+            low = dvfs_table(entry, c"voltage-states1-sram", low_id, mut buffer)
+        }
+        if high.is_empty() {
+            high = dvfs_table(entry, c"voltage-states5-sram", high_id, mut buffer)
+        }
+    }
+    (low, high)
+}

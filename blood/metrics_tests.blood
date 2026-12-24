@@ -1,0 +1,62 @@
+namespace mactop
+
+test "VM categories reconcile to physical RAM and swap rates use actual elapsed time" {
+    let page: u64 = 16384
+    let hw = Hardware { memory_bytes: 100 * page, page_bytes: page }
+    let earlier = VmCounters { at_ns: 1000000000, swap_ins: 30, swap_outs: 20 }
+    let raw = VmCounters {
+        at_ns: 3000000000,
+        internal_pages: 27,
+        purgeable_pages: 7,
+        compressor_pages: 5,
+        external_pages: 13,
+        free_pages: 24,
+        speculative_pages: 4,
+        pressure_level: 2,
+        available_percent: 64,
+        swap_ins: 36,
+        swap_outs: 19,
+        swap_used_bytes: 8 * page,
+        swap_allocated_bytes: 10 * page,
+    }
+    let reading = memory_reading(hw, raw, earlier)?
+    assert reading.app_bytes == 20 * page
+    assert reading.wired_bytes == 35 * page
+    assert reading.compressed_bytes == 5 * page
+    assert reading.cached_bytes == 20 * page
+    assert reading.free_bytes == 20 * page
+    assert reading.pressure == .Warning
+    assert reading.pressure_percent == 36
+    assert reading.swap_used_bytes == 8 * page && reading.swap_allocated_bytes == 10 * page
+    assert reading.swap_in_bytes_per_sec == 3.0 * page.to_f64()
+    assert reading.swap_out_bytes_per_sec == 0.0
+    assert (try memory_reading(Hardware { memory_bytes: page, page_bytes: page }, raw, earlier)).is_err()
+}
+
+test "process CPU uses Mach timebase and rejects reused PIDs or counter resets" {
+    let before = ProcessCounters {
+        started_seconds: 1, started_microseconds: 2, user_ticks: 150000000, system_ticks: 50000000,
+        at_ns: 500000000,
+    }
+    let after = ProcessCounters {
+        started_seconds: 1, started_microseconds: 2, user_ticks: 400000000, system_ticks: 100000000,
+        at_ns: 1000000000,
+    }
+    assert process_cpu(after, before, 2.5) == 150.0
+    assert process_cpu(ProcessCounters { started_microseconds: 3, ..after }, before, 2.5) == 0.0
+    assert process_cpu(ProcessCounters { system_ticks: 0, ..after }, before, 2.5) == 0.0
+    assert process_cpu(ProcessCounters { at_ns: 500000000, ..after }, before, 2.5) == 0.0
+}
+
+test "process names preserve UTF-8 and replace invalid bytes and controls" {
+    let name: [u8; 8] = [65, 27, 255, 195, 169, 194, 128, 66]
+    assert process_name(name) == "A �é B"
+}
+
+test "total CPU gives each physical core equal weight" {
+    let tiers: [CpuTier; 2] = [
+        CpuTier { kind: .Efficiency, cores: [100.0], frequency_ghz: .None, max_frequency_ghz: .None },
+        CpuTier { kind: .Performance, cores: [0.0, 0.0, 0.0], frequency_ghz: .None, max_frequency_ghz: .None },
+    ]
+    assert total_cpu(tiers) == 25.0
+}

@@ -1,0 +1,64 @@
+namespace mactop
+
+priv struct ProcessScan {
+    timebase_ns: f64
+    pids: Vec<i32>
+    previous: Map<u32, ProcessCounters> = Map.new()
+}
+
+priv fn open_process_scan(hardware: Hardware) -> ProcessScan needs { Darwin } fails { SampleError } {
+    let empty: [i32; 0] = []
+    let count = count_or_error(Darwin.list_pids(mut empty), "proc_listallpids")?
+    let timebase_ns = hardware.timebase_numerator.to_f64() / hardware.timebase_denominator.to_f64()
+    ProcessScan { timebase_ns, pids: Vec.filled(count + 64, 0) }
+}
+
+priv fn list_pids(mut scan: ProcessScan) -> u64 needs { Darwin } fails { SampleError } {
+    loop {
+        let capacity = scan.pids.len()
+        let count = count_or_error(
+            Darwin.list_pids(mut scan.pids.items.slice_mut(0, capacity)),
+            "proc_listallpids",
+        )?
+        if count < capacity { return count }
+        scan.pids = Vec.filled(capacity * 2, 0)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum ProcessRead { Baseline, Snapshot }
+
+priv fn scan_processes(mut scan: ProcessScan, mode: ProcessRead) -> Vec<Process> needs { Darwin } fails { SampleError } {
+    let count = list_pids(mut scan)?
+    let report = mode == .Snapshot
+    let processes: Vec<Process> = if report { Vec.with_capacity(scan.previous.len()) } else { [] }
+    let name: [u8; 64] = [0; 64]
+    let name_capacity: u64 = if report { name.len } else { 0 }
+    let observed_since = Darwin.uptime_ns()
+    errdefer scan.previous.clear()
+    for i in 0..count {
+        let pid = scan.pids[i]
+        if pid <= 0 { continue }
+        let raw = ProcessCounters {}
+        let len = Darwin.process(pid, mut raw, mut name[0..name_capacity])
+        if len == -1 { continue }
+        if len < 0 { fail .Invalid { message: "native process name exceeds buffer" } }
+        let key = pid.to_u32()
+        let prior = scan.previous.replace(key, raw)
+        if !report { continue }
+        let cpu_percent = if prior is .Some(previous) {
+            process_cpu(raw, previous, scan.timebase_ns)
+        } else {
+            0.0
+        }
+        processes.push(Process {
+            pid: key,
+            name: process_name(name[0..len.to_u64()]),
+            cpu_percent,
+            resident_bytes: raw.resident_bytes,
+        })
+    }
+    // Drop processes that exited or became inaccessible since the last scan.
+    scan.previous.retain { _, counter => counter.at_ns >= observed_since }
+    processes
+}

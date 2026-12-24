@@ -1,0 +1,72 @@
+namespace mactop
+
+priv const HELP: str = "mactop — Apple Silicon native sample\n\n  --sample  Measure CPU, memory, swap, and processes once and print a snapshot\n  --json    With --sample, emit compact JSON\n  --help    Show this help\n"
+priv const SAMPLE_WINDOW_NS: u64 = 1000000000
+
+priv extern service SampleOutput {
+    fn write(bytes: [u8]) -> i32 = "mt_write_sample"
+}
+
+priv fn wait_for_sample(baseline_at: u64) needs { std.sys.Clock } {
+    let elapsed = counter_delta(std.sys.Clock.now(), baseline_at)
+    std.time.sleep(std.time.nanos(counter_delta(SAMPLE_WINDOW_NS, elapsed)))
+}
+
+priv fn sample_once() -> Snapshot needs { Darwin, std.sys.Clock, std.mem.Arena } fails { SampleError } {
+    let sampler = open_sampler()?
+    defer close_sampler(move sampler)
+    wait_for_sample(sampler.primed_at)
+    read_sample(mut sampler)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Darwin, SampleOutput, std.mem.Arena } {
+        let sampling = false
+        let json = false
+        for arg in std.os.args() {
+            match arg {
+                "--help" | "-h" => return write_output(HELP)
+                "--sample" => sampling = true
+                "--json" => json = true
+                _ => {
+                    std.sys.Stdio.eprintln("mactop: unknown argument $arg; see --help")
+                    return 2
+                }
+            }
+        }
+        if !sampling {
+            std.sys.Stdio.eprintln("mactop: use --sample to collect a snapshot; see --help")
+            return 2
+        }
+        let snapshot = sample_once() catch {
+            SampleError.Native { operation, status } => {
+                std.sys.Stdio.eprintln("mactop: $operation failed (native status $status)")
+                return 1
+            }
+            SampleError.Invalid { message } => {
+                std.sys.Stdio.eprintln("mactop: $message")
+                return 1
+            }
+        }
+        let out = if json {
+            std.json.encode(snapshot)
+        } else {
+            let bytes = std.bytes.Bytes.new()
+            std.json.encode_pretty_into(snapshot, std.json.PrettyOptions {}, mut bytes)
+            bytes.to_str() catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("mactop: could not encode the sample")
+                    return 1
+                }
+            }
+        }
+        write_output("$out\n")
+    }
+}
+
+priv fn write_output(text: str) -> u8 needs { SampleOutput, std.sys.Stdio } {
+    let status = SampleOutput.write(text)
+    if status == 0 { return 0 }
+    std.sys.Stdio.eprintln("mactop: writing stdout failed (native status $status)")
+    1
+}
