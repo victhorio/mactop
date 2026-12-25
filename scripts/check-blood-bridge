@@ -1,0 +1,13 @@
+#!/bin/bash
+set -euo pipefail
+root="$(dirname "$(dirname "$(realpath "$0")")")"
+"$root/scripts/build-blood-bridge"
+out="$root/target/blood-bridge"
+check="$(mktemp "$out/check.XXXXXX")"
+trap 'rm -f "$check"' EXIT
+xcrun swiftc -swift-version 6 -target "arm64-apple-macos${MACOSX_DEPLOYMENT_TARGET:-14.0}" \
+    -I "$root/macos/Sources/CMactop" -L "$out" \
+    -framework IOKit -framework CoreFoundation -lIOReport \
+    "$root"/macos/Sources/MetricsCore/*.swift "$root/blood/bridge/contract.swift" \
+    -o "$check"
+"$check"

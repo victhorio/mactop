@@ -1,0 +1,198 @@
+namespace mactop.bridge
+
+priv linear struct State {
+    worker: WorkerHandles
+    initial: Option<mactop.Delivery> = .None
+    origin_ns: u64 = 0
+    origin_sequence: u64 = 0
+}
+
+priv linear struct WorkerHandles {
+    slot: std.sync.Shared<std.sync.Mutex<mactop.Exchange>>
+    changes: std.sync.Shared<std.sync.Channel<()>>
+}
+
+@repr(C)
+priv struct MemoryRecord {
+    app_bytes: u64
+    wired_bytes: u64
+    compressed_bytes: u64
+    cached_bytes: u64
+    free_bytes: u64
+    swap_used_bytes: u64
+    swap_allocated_bytes: u64
+    pressure: u32
+    pressure_percent: u32
+    swap_in_bytes_per_sec: f64
+    swap_out_bytes_per_sec: f64
+}
+
+priv extern service Host {
+    fn ready(handle: u64) = "mt_bridge_ready"
+    fn error(handle: u64, text: [u8]) = "mt_bridge_error"
+    fn prepare(handle: u64, memory: MemoryRecord, machine: [u8],
+        tiers: u64, processes: u64, cores: u64, text: u64, time_seconds: f64,
+        sequence: u64, reset: u8, delayed: u8,
+    ) -> bool = "mt_bridge_prepare"
+    fn tier(handle: u64, index: u64, kind: u32, cores: [f64],
+        clock: f64, max_clock: f64,
+    ) = "mt_bridge_tier"
+    fn process(handle: u64, index: u64, pid: u32, name: [u8],
+        cpu: f64, memory: u64,
+    ) = "mt_bridge_process"
+}
+
+priv fn release_state(move state: State) {
+    let State { worker, .. } = move state
+    release_worker(move worker)
+}
+
+priv fn release_worker(move worker: WorkerHandles) {
+    let WorkerHandles { slot, changes } = move worker
+    std.sync.Shared.release_with(move slot) { move mutex =>
+        let _ = std.sync.Mutex.into_inner(move mutex)
+    }
+    std.sync.Shared.release_with(move changes) { move channel =>
+        std.sync.Channel.release(move channel)
+    }
+}
+
+@export("mt_blood_create")
+pub fn create() -> u64 {
+    let state = State {
+        worker: WorkerHandles {
+            slot: std.sync.Shared.new(std.sync.Mutex.new(mactop.Exchange { settings: mactop.Settings {} })),
+            changes: std.sync.Shared.new(std.sync.Channel.new(1)),
+        },
+    }
+    match move std.hot.try_box_new_shared(move state) {
+        .Ok(raw) => raw
+        .Err(state) => {
+            release_state(move state)
+            0
+        }
+    }
+}
+
+@export("mt_blood_run")
+pub fn run(raw: u64, handle: u64, demo: u8) -> i32 {
+    let owned = std.hot.try_with_box<State, WorkerHandles>(raw, { state =>
+        WorkerHandles { slot: state.worker.slot.share(), changes: state.worker.changes.share() }
+    })
+    let .Some(worker) = move owned else { return -1 }
+    defer release_worker(move worker)
+    provide { mactop.Darwin, Host, std.sys.Clock.Live } {
+        worker.slot.with { mailbox =>
+            worker.changes.with { signal =>
+                if demo == 0 {
+                    provide { std.mem.Arena } {
+                        mactop.collect_live(mailbox, signal, { => Host.ready(handle) })
+                    }
+                } else {
+                    mactop.collect_demo(mailbox, signal, { => Host.ready(handle) })
+                }
+            }
+        }
+    }
+    1
+}
+
+@export("mt_blood_prime")
+pub fn prime(raw: u64, handle: u64) -> i32 {
+    provide { Host } {
+        std.hot.try_with_box_mut<State, i32>(raw, { mut state =>
+            let pending = state.worker.slot.with { slot => mactop.take_delivery(slot) }
+            let .Some(delivery) = move pending else { return -1 }
+            if delivery.result is .Err(error) {
+                Host.error(handle, mactop.sample_error_text(error))
+                return -1
+            }
+            state.origin_ns = delivery.at_ns
+            state.origin_sequence = delivery.sequence
+            state.initial = .Some(move delivery)
+            1
+        }) ?? -1
+    }
+}
+
+@export("mt_blood_poll")
+pub fn poll(raw: u64, handle: u64) -> i32 {
+    provide { Host } {
+        std.hot.try_with_box_mut<State, i32>(raw, { mut state =>
+            let first = state.initial.is_some()
+            let pending = if first {
+                std.mem.replace(mut state.initial, .None)
+            } else {
+                state.worker.slot.with { slot => mactop.take_delivery(slot) }
+            }
+            let .Some(delivery) = move pending else { return 0 }
+            match delivery.result {
+                .Err(error) => {
+                    Host.error(handle, mactop.sample_error_text(error))
+                    -1
+                }
+                .Ok(snapshot) => write_snapshot(handle, snapshot,
+                    (delivery.at_ns - state.origin_ns).to_f64() / 1000000000.0,
+                    delivery.sequence - state.origin_sequence, first, delivery.delayed)
+            }
+        }) ?? -1
+    }
+}
+
+priv fn write_snapshot(handle: u64, snapshot: mactop.Snapshot, seconds: f64,
+    sequence: u64, reset: bool, delayed: bool,
+) -> i32 needs { Host } {
+    let cores: u64 = 0
+    for tier in snapshot.cpu { cores += tier.cores.len() }
+    let text = snapshot.machine.len()
+    for process in snapshot.processes { text += process.name.len() }
+    let m = snapshot.memory
+    let pressure: u32 = match m.pressure { .Normal => 0, .Warning => 1, .Critical => 2 }
+    let memory = MemoryRecord {
+        app_bytes: m.app_bytes, wired_bytes: m.wired_bytes, compressed_bytes: m.compressed_bytes,
+        cached_bytes: m.cached_bytes, free_bytes: m.free_bytes,
+        swap_used_bytes: m.swap_used_bytes, swap_allocated_bytes: m.swap_allocated_bytes,
+        pressure, pressure_percent: m.pressure_percent,
+        swap_in_bytes_per_sec: m.swap_in_bytes_per_sec, swap_out_bytes_per_sec: m.swap_out_bytes_per_sec,
+    }
+    if !Host.prepare(handle, memory, snapshot.machine, snapshot.cpu.len(), snapshot.processes.len(),
+        cores, text, seconds, sequence, if reset { 1 } else { 0 }, if delayed { 1 } else { 0 }) {
+        return -1
+    }
+    for i in 0..snapshot.cpu.len() {
+        let tier = snapshot.cpu[i]
+        let kind: u32 = match tier.kind { .Efficiency => 0, .Performance => 1, .Super => 2 }
+        Host.tier(handle, i, kind, tier.cores, tier.frequency_ghz ?? std.f64.NAN, tier.max_frequency_ghz ?? std.f64.NAN)
+    }
+    for i in 0..snapshot.processes.len() {
+        let p = snapshot.processes[i]
+        Host.process(handle, i, p.pid, p.name, p.cpu_percent, p.resident_bytes)
+    }
+    1
+}
+
+@export("mt_blood_set_rate")
+pub fn set_rate(raw: u64, milliseconds: u32) -> i32 {
+    let .Some(rate) = mactop.rate_from_milliseconds(milliseconds) else { return -1 }
+    std.hot.try_with_box<State, i32>(raw, { state =>
+        state.worker.slot.with { slot =>
+            state.worker.changes.with { changes =>
+                mactop.change_settings(slot, changes, mactop.Settings { rate })
+            }
+        }
+        0
+    }) ?? -1
+}
+
+@export("mt_blood_stop")
+pub fn stop(raw: u64) {
+    let _ = std.hot.try_with_box<State, ()>(raw, { state =>
+        state.worker.changes.with { changes => std.sync.Channel.close(changes) }
+    })
+}
+
+@export("mt_blood_destroy")
+pub fn destroy(raw: u64) {
+    let boxed = std.hot.try_box_into_inner<State>(raw)
+    if move boxed is .Some(state) { release_state(move state) }
+}

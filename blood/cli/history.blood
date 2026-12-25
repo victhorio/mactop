@@ -1,0 +1,110 @@
+namespace mactop
+
+priv const HISTORY_NS: u64 = 60000000000
+priv const LEVELS: [str; 9] = ["·", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+
+@derive(Copy)
+priv struct HistoryPoint {
+    at_ns: u64
+    continuous: bool
+    cpu: f64
+    memory: f64
+    swap_in: f64
+    swap_out: f64
+}
+
+priv fn append_point(mut history: std.VecDeque<HistoryPoint>, snapshot: Snapshot, at_ns: u64, continuous: bool) {
+    history.push_back(HistoryPoint {
+        at_ns, continuous,
+        cpu: snapshot.cpu_percent,
+        memory: memory_percent(snapshot.memory),
+        swap_in: snapshot.memory.swap_in_bytes_per_sec,
+        swap_out: snapshot.memory.swap_out_bytes_per_sec,
+    })
+    // Keep the predecessor even when the next point is exactly at the left edge.
+    while history.get(1) is .Some(point) {
+        if at_ns - point.at_ns <= HISTORY_NS { break }
+        let _ = history.pop_front()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Series { Cpu, Ram, SwapIn, SwapOut }
+
+priv fn history_value(point: HistoryPoint, series: Series) -> f64 {
+    match series {
+        .Cpu => point.cpu
+        .Ram => point.memory
+        .SwapIn => point.swap_in
+        .SwapOut => point.swap_out
+    }
+}
+
+priv fn history_buckets(history: std.VecDeque<HistoryPoint>, series: Series, width: u64) -> Vec<f64> {
+    let buckets = Vec.filled(width, -1.0)
+    if width == 0 { return buckets }
+    let .Some(last) = history.back() else { return buckets }
+    let previous: Option<HistoryPoint> = .None
+    for i in 0..history.len() {
+        let .Some(point) = history.get(i) else { break }
+        let age = last.at_ns - point.at_ns
+        if age > HISTORY_NS {
+            previous = .Some(point.to_owned())
+            continue
+        }
+        let column = history_column(age, width)
+        let interval: Option<HistoryPoint> = if point.continuous { previous } else { .None }
+        let start = if interval is .Some(before) {
+            history_column(last.at_ns - before.at_ns, width)
+        } else {
+            column
+        }
+        let end = if series != .Ram && interval.is_some() {
+            // A rate ending at a bucket boundary belongs to the preceding bucket.
+            let right = (HISTORY_NS - age) * width
+            if right == 0 {
+                previous = .Some(point.to_owned())
+                continue
+            }
+            std.num.max(start, (right - 1) / HISTORY_NS)
+        } else {
+            column
+        }
+        let value = history_value(point, series)
+        for j in start..=end {
+            if series == .Ram {
+                // RAM readings are points, not rates. Interpolate only within a segment.
+                let column_age = HISTORY_NS - (j + 1) * HISTORY_NS / width
+                if (interval is .Some(before)) && point.at_ns > before.at_ns && j < end {
+                    let fraction = 1.0 - counter_delta(column_age, age).to_f64() /
+                        (point.at_ns - before.at_ns).to_f64()
+                    buckets[j] = std.f64.lerp(before.memory, value, std.f64.clamp(fraction, 0.0, 1.0))
+                } else {
+                    buckets[j] = value
+                }
+            } else {
+                buckets[j] = std.f64.max(buckets[j], value)
+            }
+        }
+        previous = .Some(point.to_owned())
+    }
+    buckets
+}
+
+priv fn history_column(age: u64, width: u64) -> u64 {
+    let elapsed = counter_delta(HISTORY_NS, age)
+    std.num.min(width - 1, elapsed * width / HISTORY_NS)
+}
+
+priv fn history_line(buckets: [f64], scale: f64) -> str {
+    let text = std.bytes.Bytes.with_capacity(buckets.len * 3)
+    for value in buckets {
+        if value < 0.0 {
+            text.push_byte(32)
+        } else {
+            let level = std.f64.ceil(std.f64.clamp(value / scale, 0.0, 1.0) * 8.0).to_u64()
+            text.push_str(LEVELS[level])
+        }
+    }
+    text.into_str() ?? ""
+}

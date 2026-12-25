@@ -23,7 +23,7 @@ public enum UpdateFrequency: UInt32, CaseIterable, Sendable {
 
 /// A single consumer owns this instance. Initialization and destruction can block;
 /// the app keeps its entire lifetime on a background task. Native measurement
-/// handles remain on the joined Rust worker, not the Swift executor.
+/// handles stay on the sampling worker until shutdown joins it.
 public final class NativeSampler {
   private var handle: OpaquePointer?
 

@@ -59,7 +59,7 @@ typedef struct {
 } MactopSnapshot;
 
 /*
- * Starts the shared Rust sampler (may block about one second for live metrics).
+ * Starts the shared sampler (may block about one second for live metrics).
  * demo = 0 selects native metrics; nonzero selects fixtures. No automatic fallback.
  * Returns NULL on failure and writes bounded, NUL-terminated UTF-8 error text if
  * error != NULL and error_capacity > 0. The buffer must have error_capacity bytes.

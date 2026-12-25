@@ -1,0 +1,31 @@
+namespace mactop
+
+priv fn arm_freshness(timer: std.sync.Mutex<u64>, changes: std.sync.Channel<()>, deadline: u64) {
+    let sooner = timer.with { mut at =>
+        let previous = at
+        at = deadline
+        deadline > 0 && (previous == 0 || deadline < previous)
+    }
+    if sooner { let _ = changes.try_send(()) }
+}
+
+priv fn watch_freshness(timer: std.sync.Mutex<u64>, changes: std.sync.Channel<()>, notify: () -> ()) needs { std.sys.Clock } {
+    while !changes.is_closed() {
+        let now = std.sys.Clock.now()
+        let (deadline, expired) = timer.with { mut at =>
+            if at != 0 && now >= at {
+                at = 0
+                (0u64, true)
+            } else {
+                (at, false)
+            }
+        }
+        if expired {
+            notify()
+        } else if deadline == 0 {
+            if (try changes.recv()).is_err() { return }
+        } else {
+            let _ = changes.recv_timeout(deadline - now)
+        }
+    }
+}

@@ -1,0 +1,168 @@
+namespace mactop
+
+pub const MIB: u64 = 1048576
+pub const GIB: u64 = 1073741824
+
+pub enum SampleError {
+    Native { operation: str, status: i32 }
+    Invalid { message: str }
+}
+
+pub fn sample_error_text(error: SampleError) -> str {
+    match error {
+        .Native { operation, status } => "$operation failed (native status $status)"
+        .Invalid { message } => message.clone()
+    }
+}
+
+priv fn check_status(status: i32, operation: str) fails { SampleError } {
+    if status != 0 { fail .Native { operation: operation.clone(), status } }
+}
+
+priv fn count_or_error(count: i32, operation: str) -> u64 fails { SampleError } {
+    if count < 0 { fail .Native { operation: operation.clone(), status: -count } }
+    count.to_u64()
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum TierKind { Efficiency, Performance, Super }
+
+@derive(Copy, Eq, std.Json)
+pub enum Pressure { Normal, Warning, Critical }
+
+@derive(std.Json)
+pub struct CpuTier {
+    kind: TierKind
+    cores: Vec<f64>
+    frequency_ghz: Option<f64>
+    max_frequency_ghz: Option<f64>
+}
+
+@derive(std.Json)
+pub struct Memory {
+    app_bytes: u64
+    wired_bytes: u64
+    compressed_bytes: u64
+    cached_bytes: u64
+    free_bytes: u64
+    pressure: Pressure
+    pressure_percent: u32
+    swap_used_bytes: u64
+    swap_allocated_bytes: u64
+    swap_in_bytes_per_sec: f64
+    swap_out_bytes_per_sec: f64
+}
+
+@derive(std.Json)
+pub struct Process {
+    pid: u32
+    name: str
+    cpu_percent: f64
+    resident_bytes: u64
+}
+
+@derive(std.Json)
+pub struct Snapshot {
+    machine: str
+    cpu_percent: f64
+    cpu: Vec<CpuTier>
+    memory: Memory
+    processes: Vec<Process>
+}
+
+pub fn used_memory(m: Memory) -> u64 {
+    m.app_bytes + m.wired_bytes + m.compressed_bytes
+}
+
+pub fn available_memory(m: Memory) -> u64 {
+    m.cached_bytes + m.free_bytes
+}
+
+pub fn memory_percent(m: Memory) -> f64 {
+    let used = used_memory(m).to_f64()
+    100.0 * used / (used + available_memory(m).to_f64())
+}
+
+pub fn counter_delta(current: u64, previous: u64) -> u64 {
+    current - std.num.min(current, previous)
+}
+
+priv fn rate(current: u64, previous: u64, now_ns: u64, then_ns: u64) -> f64 {
+    if now_ns <= then_ns { return 0.0 }
+    counter_delta(current, previous).to_f64() / (now_ns - then_ns).to_f64() * 1000000000.0
+}
+
+priv fn memory_reading(hw: Hardware, raw: VmCounters, prior: VmCounters) -> Memory fails { SampleError } {
+    let page_bytes = hw.page_bytes
+    let app_bytes = counter_delta(raw.internal_pages, raw.purgeable_pages) * page_bytes
+    let compressed_bytes = raw.compressor_pages * page_bytes
+    let cached_bytes = (raw.external_pages + raw.purgeable_pages) * page_bytes
+    let free_bytes = counter_delta(raw.free_pages, raw.speculative_pages) * page_bytes
+    let accounted = app_bytes + compressed_bytes + cached_bytes + free_bytes
+    if accounted > hw.memory_bytes {
+        fail .Invalid { message: "inconsistent physical memory counters" }
+    }
+    let pressure = match raw.pressure_level {
+        1 => Pressure.Normal
+        2 => Pressure.Warning
+        4 => Pressure.Critical
+        level => fail .Invalid { message: "unknown memory pressure level $level" }
+    }
+    if raw.available_percent > 100 {
+        fail .Invalid { message: "invalid available-memory percentage" }
+    }
+    Memory {
+        app_bytes,
+        wired_bytes: hw.memory_bytes - accounted,
+        compressed_bytes,
+        cached_bytes,
+        free_bytes,
+        pressure,
+        pressure_percent: 100 - raw.available_percent,
+        swap_used_bytes: raw.swap_used_bytes,
+        swap_allocated_bytes: raw.swap_allocated_bytes,
+        swap_in_bytes_per_sec: rate(raw.swap_ins, prior.swap_ins, raw.at_ns, prior.at_ns) * page_bytes.to_f64(),
+        swap_out_bytes_per_sec: rate(raw.swap_outs, prior.swap_outs, raw.at_ns, prior.at_ns) * page_bytes.to_f64(),
+    }
+}
+
+priv fn process_cpu(raw: ProcessCounters, prior: ProcessCounters, timebase_ns: f64) -> f64 {
+    if raw.started_seconds != prior.started_seconds ||
+        raw.started_microseconds != prior.started_microseconds ||
+        raw.user_ticks < prior.user_ticks || raw.system_ticks < prior.system_ticks {
+        return 0.0
+    }
+    let ticks = (raw.user_ticks - prior.user_ticks).to_f64() +
+        (raw.system_ticks - prior.system_ticks).to_f64()
+    if raw.at_ns <= prior.at_ns { return 0.0 }
+    100.0 * ticks * timebase_ns / (raw.at_ns - prior.at_ns).to_f64()
+}
+
+priv fn process_name(raw: [u8]) -> str {
+    let name = std.text.from_utf8_lossy(raw)
+    let clean = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < name.len() {
+        let ch = std.text.decode_char(name, at)
+        if ch.c <= 31 || (ch.c >= 127 && ch.c <= 159) {
+            clean.push_str(name[start..at])
+            clean.push_byte(32)
+            start = at + ch.len
+        }
+        at += ch.len
+    }
+    if start == 0 { return name }
+    clean.push_str(name[start..])
+    clean.to_str() ?? ""
+}
+
+priv fn total_cpu(cpu: [CpuTier]) -> f64 {
+    let active: f64 = 0.0
+    let cores: u64 = 0
+    for tier in cpu {
+        for value in tier.cores { active += value }
+        cores += tier.cores.len()
+    }
+    active / cores.to_f64()
+}

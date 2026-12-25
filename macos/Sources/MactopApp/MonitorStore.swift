@@ -51,6 +51,9 @@ final class MonitorStore: ObservableObject {
   private var worker: Task<Void, Never>?
   private var delay: Task<Void, Never>?
   private var lastReceived: ContinuousClock.Instant?
+  private var freshUntil: ContinuousClock.Instant?
+
+  private var freshnessWindow: Duration { max(.seconds(3), frequency.interval * 3) }
 
   init(demo: Bool = false) { isDemo = demo }
 
@@ -105,7 +108,14 @@ final class MonitorStore: ObservableObject {
 
   func setFrequency(_ frequency: UpdateFrequency) {
     guard self.frequency != frequency else { return }
+    let now = ContinuousClock.now
+    checkStaleness(at: now)
     self.frequency = frequency
+    if !isStale, let lastReceived, let freshUntil {
+      let window = freshnessWindow
+      // A faster rate gets time to deliver, bounded by the prior deadline.
+      self.freshUntil = max(lastReceived + window, min(freshUntil, now + window))
+    }
     delay?.cancel()
   }
 
@@ -140,7 +150,9 @@ final class MonitorStore: ObservableObject {
     next.reading = reading
     next.error = nil
     next.isStale = false
-    lastReceived = .now
+    let received = ContinuousClock.now
+    lastReceived = received
+    freshUntil = received + freshnessWindow
     state = next
   }
 
@@ -152,10 +164,8 @@ final class MonitorStore: ObservableObject {
     state = next
   }
 
-  private func checkStaleness() {
-    if !isStale, let lastReceived,
-      lastReceived.duration(to: .now) > max(.seconds(3), frequency.interval * 3)
-    {
+  private func checkStaleness(at now: ContinuousClock.Instant = .now) {
+    if !isStale, let freshUntil, now >= freshUntil {
       state.isStale = true
     }
   }

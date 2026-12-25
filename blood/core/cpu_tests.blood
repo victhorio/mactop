@@ -1,0 +1,107 @@
+namespace mactop
+
+priv fn cpu_fixture(frequencies: Vec<f64>, inputs: [(str, [i64; 4])]) -> CpuTier fails { SampleError } {
+    let tier = TierSpec { kind: .Efficiency, family: "ECPU", count: inputs.len, frequencies: frequencies.clone() }
+    let states: [str; 4] = ["DOWN", "IDLE", "V0P0", "V1P0"]
+    let cores = Vec.with_capacity<Residency>(inputs.len)
+    for input in inputs {
+        let name = input.0.clone()
+        let order = core_order(name, tier.family)
+        let core = Residency { name, order }
+        for i in 0..4 { add_residency(mut core, states[i], input.1[i], tier.frequencies)? }
+        cores.push(move core)
+    }
+    tier_reading(tier, mut cores)?
+}
+
+test "CPU residency and tier clock are weighted by time in each state" {
+    let reading = cpu_fixture([1.0, 2.0], [
+        ("ECPU1", [0, 25, 0, 75]),
+        ("ECPU0", [25, 50, 10, 15]),
+    ])?
+    assert reading.cores == [25.0, 75.0]
+    assert reading.frequency_ghz == .Some(1.9)
+    assert reading.max_frequency_ghz == .Some(2.0)
+
+    let idle = cpu_fixture([1.0, 2.0], [("ECPU0", [0, 100, 0, 0])])?
+    assert idle.cores == [0.0]
+    assert idle.frequency_ghz.is_none()
+    assert idle.max_frequency_ghz == .Some(2.0)
+}
+
+test "missing or mismatched DVFS tables preserve measured activity" {
+    let tables: [Vec<f64>; 3] = [[], [1.0], [1.0, 2.0, 3.0]]
+    for table in tables {
+        let reading = cpu_fixture(table, [("ECPU0", [25, 50, 10, 15])])?
+        assert reading.cores == [25.0]
+        assert reading.frequency_ghz.is_none()
+        assert std.json.encode(reading).contains("\"frequency_ghz\":null")
+    }
+}
+
+test "unsupported CPU states are rejected even when their residency is zero" {
+    let core = Residency { name: "ECPU0", order: core_order("ECPU0", "ECPU") }
+    let invalid: [str; 5] = ["", "P0V0", "V0", "IDLE0", "DOWN0"]
+    for state in invalid {
+        assert (try add_residency(mut core, state, 0, [1.0])).is_err()
+    }
+}
+
+test "native CPU identity sorts numerically and rejects duplicates and malformed intervals" {
+    let reading = cpu_fixture([1.0, 2.0], [
+        ("DIE_10_ECPU2_CPU0", [0, 0, 100, 0]),
+        ("DIE_2_ECPU10_CPU0", [0, 10, 90, 0]),
+        ("DIE_2_ECPU2_CPU10", [0, 20, 80, 0]),
+        ("DIE_2_ECPU2_CPU2", [0, 30, 70, 0]),
+        ("DIE_2_ECPU2_CPU0", [0, 40, 60, 0]),
+    ])?
+    assert reading.cores == [60.0, 70.0, 80.0, 90.0, 100.0]
+    assert reading.frequency_ghz == .Some(1.0)
+    assert (try cpu_fixture([1.0, 2.0], [
+        ("DIE_0_ECPU0_CPU0", [0, 50, 25, 25]),
+        ("DIE_0_ECPU0_CPU0", [0, 50, 25, 25]),
+    ])).is_err()
+    assert (try cpu_fixture([1.0, 2.0], [("ECPU0", [0, 0, 0, 0])])).is_err()
+    assert (try cpu_fixture([1.0, 2.0], [("ECPU0", [0, 0, -1, 100])])).is_err()
+    let unknown = Residency { name: "ECPU0", order: CoreOrder { die: 0, cluster: 0, core: 0 } }
+    assert (try add_residency(mut unknown, "IDLE0", 0, [])).is_err()
+}
+
+test "DVFS tables accept the Hz and kHz layouts and reject descending entries" {
+    let khz: [u8; 16] = [64, 66, 15, 0, 0, 0, 0, 0, 128, 132, 30, 0, 0, 0, 0, 0]
+    let hz: [u8; 16] = [0, 202, 154, 59, 0, 0, 0, 0, 0, 148, 53, 119, 0, 0, 0, 0]
+    assert decode_frequencies(khz) == [1.0, 2.0]
+    assert decode_frequencies(hz) == [1.0, 2.0]
+    assert decode_frequencies(khz[0..15]).is_empty()
+    let descending: [u8; 16] = [128, 132, 30, 0, 0, 0, 0, 0, 64, 66, 15, 0, 0, 0, 0, 0]
+    assert decode_frequencies(descending).is_empty()
+    let clusters: [u8; 32] = [
+        7, 2, 0, 0, 0, 0, 0, 0,
+        9, 1, 0, 0, 0, 0, 0, 0,
+        7, 2, 0, 0, 0, 0, 0, 0,
+        3, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    assert cluster_ids(clusters) == .Some((9, 7))
+    assert cluster_ids(clusters[0..8]).is_none()
+}
+
+test "CPU tiers use the native family and leave the three-tier middle clock unavailable" {
+    let kinds: [Vec<TierKind>; 3] = [
+        [.Efficiency, .Performance, .Super],
+        [.Efficiency, .Performance],
+        [.Performance, .Super],
+    ]
+    for topology in kinds {
+        let tiers = Vec.with_capacity<TierSpec>(topology.len())
+        for kind in topology {
+            tiers.push(TierSpec { kind, count: 2, family: "", frequencies: [] })
+        }
+        route_tiers(mut tiers, [2.0], [4.0])
+        let performance: u64 = if topology[0] == .Efficiency { 1 } else { 0 }
+        let super_chip = topology[topology.len() - 1] == .Super
+        assert tiers[performance].family == (if super_chip { "MCPU" } else { "PCPU" })
+        assert tiers[0].frequencies == [2.0]
+        assert tiers[tiers.len() - 1].frequencies == [4.0]
+        if tiers.len() == 3 { assert tiers[1].frequencies.is_empty() }
+    }
+}

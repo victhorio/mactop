@@ -1,0 +1,149 @@
+namespace mactop
+
+priv extern service CounterLayout {
+    fn counter_layout(mut hw: Hardware, mut vm: VmCounters, mut process: ProcessCounters) = "mt_test_counter_layout"
+}
+
+test "Darwin writes every counter into the expected Blood field" {
+    provide { CounterLayout } {
+        let hw = Hardware {}
+        let vm = VmCounters {}
+        let process = ProcessCounters {}
+        CounterLayout.counter_layout(mut hw, mut vm, mut process)
+
+        assert hw.memory_bytes == 1001 && hw.page_bytes == 1002
+        assert hw.timebase_numerator == 1003 && hw.timebase_denominator == 1004
+        assert vm.at_ns == 2001
+        assert vm.internal_pages == 2002 && vm.purgeable_pages == 2003 && vm.compressor_pages == 2004
+        assert vm.external_pages == 2005 && vm.free_pages == 2006 && vm.speculative_pages == 2007
+        assert vm.swap_ins == 2008 && vm.swap_outs == 2009
+        assert vm.swap_used_bytes == 2010 && vm.swap_allocated_bytes == 2011
+        assert vm.pressure_level == 2012 && vm.available_percent == 2013
+        assert process.started_seconds == 3001 && process.started_microseconds == 3002
+        assert process.user_ticks == 3003 && process.system_ticks == 3004
+        assert process.at_ns == 3005 && process.resident_bytes == 3006
+    }
+}
+
+priv fn self_cpu_ns() -> u64 needs { NativeTest } {
+    let ns = NativeTest.cpu_ns()
+    assert ns >= 0
+    ns.to_u64()
+}
+
+priv fn burn_for_ns(duration: u64) -> u64 {
+    let until = std.perf.now_ns() + duration
+    let value: u64 = 0
+    while std.perf.now_ns() < until {
+        value = (value + 1).black_box()
+    }
+    value
+}
+
+test "sampling waits only for the unused part of its measurement window" {
+    provide { std.sys.Clock.Test } {
+        std.sys.Clock.Test.reset()
+        let baseline = std.sys.Clock.now()
+        std.sys.Clock.Test.advance(std.time.millis(35))
+        wait_for_sample(baseline)
+        assert std.sys.Clock.now() == baseline + SAMPLE_WINDOW_NS
+
+        std.sys.Clock.Test.advance(std.time.millis(50))
+        let overdue = std.sys.Clock.now()
+        wait_for_sample(baseline)
+        assert std.sys.Clock.now() == overdue
+    }
+}
+
+test "live sample matches physical RAM and reports the native CPU topology" {
+    provide { Darwin, std.sys.Clock.Live, std.mem.Arena } {
+        let hw = Hardware {}
+        check_status(Darwin.hardware(mut hw), "hardware")?
+        let reading = sample_once()?
+        let mem = reading.memory
+        assert mem.app_bytes + mem.wired_bytes + mem.compressed_bytes + mem.cached_bytes + mem.free_bytes == hw.memory_bytes
+        assert mem.pressure_percent <= 100
+        assert mem.swap_used_bytes <= mem.swap_allocated_bytes
+        assert reading.cpu_percent >= 0.0 && reading.cpu_percent <= 100.0
+        let core_count: u64 = 0
+        for tier in reading.cpu {
+            assert tier.cores.len() > 0
+            core_count += tier.cores.len()
+            for activity in tier.cores { assert activity >= 0.0 && activity <= 100.0 }
+            if tier.frequency_ghz is .Some(ghz) {
+                let .Some(max) = tier.max_frequency_ghz else {
+                    assert false
+                    return
+                }
+                assert ghz > 0.0 && ghz <= max
+            }
+        }
+        assert core_count == sysctl_u32(c"hw.physicalcpu", "hw.physicalcpu")?.to_u64()
+        assert !reading.processes.is_empty()
+    }
+}
+
+test "successive readings use current baselines and recover after a native read error" {
+    provide { Darwin, NativeTest, std.sys.Clock.Live, std.mem.Arena, std.tasks.PoolTasks } {
+        let sampler = open_sampler()?
+        defer close_sampler(move sampler)
+        let pid = NativeTest.pid().to_u32()
+        scope {
+            let warmup = fork { burn_for_ns(150000000) }
+            std.tasks.Task.join_ok(move warmup)
+        }
+        let before_start = std.perf.now_ns()
+        let before_cpu_start = self_cpu_ns()
+        let first = read_sample(mut sampler)?
+        let before_cpu_end = self_cpu_ns()
+        let before_end = std.perf.now_ns()
+        let initial = sampler.processes.previous.get(pid)?
+        let first_vm_at = sampler.vm.at_ns
+
+        scope {
+            let interval = fork { burn_for_ns(100000000) }
+            std.tasks.Task.join_ok(move interval)
+        }
+        let host = sampler.host
+        sampler.host = 0
+        let failed = try read_sample(mut sampler)
+        sampler.host = host
+        assert failed is .Err(.Native { operation: "Mach VM, swap, or pressure counters", .. })
+        assert sampler.vm.at_ns == first_vm_at
+        assert sampler.processes.previous.get(pid)?.at_ns == initial.at_ns
+
+        scope {
+            let one = fork { burn_for_ns(350000000) }
+            let two = fork { burn_for_ns(350000000) }
+            let touched = Vec.filled<u8>(32 * 1024 * 1024, 171)
+            std.tasks.Task.join_ok(move one)
+            std.tasks.Task.join_ok(move two)
+            let after_start = std.perf.now_ns()
+            let after_cpu_start = self_cpu_ns()
+            let next = read_sample(mut sampler)?
+            let after_cpu_end = self_cpu_ns()
+            let after_end = std.perf.now_ns()
+            touched[0].black_box()
+            assert next.machine == first.machine && next.cpu.len() == first.cpu.len()
+            assert sampler.vm.at_ns > first_vm_at
+            assert sampler.processes.previous.get(pid)?.at_ns > initial.at_ns
+
+            // Bound both counter deltas without assuming collection is instantaneous.
+            // getrusage rounds each user/system counter to microseconds.
+            let lower = 100.0 * counter_delta(after_cpu_start, before_cpu_end + 4000).to_f64() /
+                (after_end - before_start).to_f64()
+            let upper = 100.0 * (after_cpu_end - before_cpu_start + 4000).to_f64() /
+                (after_start - before_end).to_f64()
+            let seen = false
+            for process in next.processes {
+                if process.pid == pid {
+                    assert process.cpu_percent >= lower && process.cpu_percent <= upper
+                    assert process.resident_bytes > initial.resident_bytes + 16 * 1024 * 1024
+                    seen = true
+                    break
+                }
+            }
+            assert seen
+        }
+    }
+}

@@ -1,0 +1,20 @@
+#!/bin/bash
+set -euo pipefail
+root="$(dirname "$(dirname "$(realpath "$0")")")"
+out="$root/target/blood-bridge"
+mkdir -p "$out"
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+
+# Serialize bridge builds sharing the Blood store and archive.
+exec 9>>"$out/build.lock"
+/usr/bin/lockf 9
+(
+    cd "$root/blood"
+    blood build mactop.bridge --release --emit staticlib --emit-header "$out/blood-exports.h" \
+        -o "$out/libworker.a"
+    xcrun clang -arch arm64 -std=c11 -O2 -Wall -Wextra -Werror -I "$out" \
+        -c "$root/blood/bridge/host.c" -o "$out/host.o"
+    xcrun libtool -static -D -o "$out/libmactop.next.a" "$out/host.o" "$out/libworker.a"
+    mv -f "$out/libmactop.next.a" "$out/libmactop.a"
+) 9>&-
+printf '%s\n' "$out/libmactop.a"

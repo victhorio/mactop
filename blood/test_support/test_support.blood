@@ -1,0 +1,6 @@
+namespace mactop
+
+pub extern service NativeTest {
+    fn cpu_ns() -> i64 = "mt_test_self_cpu_ns"
+    fn pid() -> i32 = "getpid"
+}

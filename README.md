@@ -14,25 +14,27 @@ Personal project, shared as-is. No support or maintenance commitments.
 
 ## Run
 
-Requires macOS on Apple Silicon and Rust.
+Build with Blood 0.0.22 and Clang 16+ on Apple Silicon. Live readings are
+validated on the M5 Pro with macOS 27.
 
 ```sh
-cargo run --release
+(cd blood && blood build mactop.main --release -o ../target/mactop)
+./target/mactop
 ```
 
-Press `?` for controls. Minimum terminal size is 90×25.
-
-Live collection uses private Apple APIs; tested on an M4 Pro.
+Press `?` for controls. Minimum terminal size is 80×24. Use `--sample` for one
+JSON snapshot or `--demo` for synthetic data.
 
 ## Menu bar app
 
-Requires macOS 14+, Apple Silicon, Rust, and Swift 6.2+ (Xcode or Command Line Tools).
+Also requires Swift 6.2+ (Xcode or Command Line Tools).
 
 ```sh
 ./scripts/run-app
 ```
 
-Separate CPU and MEM items open basic detail popovers. The native app shares the Rust collector with the TUI; UI design is still a work in progress. Build and architecture notes are in [development notes](docs/DEVELOPMENT.md#native-app).
+Separate CPU and MEM items open detail popovers. Both interfaces use the same
+Blood collector. See the [development notes](docs/DEVELOPMENT.md#native-app).
 
 ## License
 

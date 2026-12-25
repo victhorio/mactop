@@ -1,0 +1,137 @@
+namespace mactop
+
+@derive(Copy, Eq)
+priv enum ProcessSort { Cpu, Memory }
+
+@derive(Copy, Eq)
+priv enum Overlay { None, Help, Rate }
+
+@derive(Copy)
+priv enum DashboardEvent { SampleReady, Dismiss, Help }
+
+priv struct Dashboard {
+    demo: bool
+    settings: Settings = Settings {}
+    overlay: Overlay = .None
+    sort: ProcessSort = .Cpu
+    expanded: bool = false
+    paused: bool = false
+    offset: u64 = 0
+    visible_rows: u64 = 0
+    snapshot: Option<Snapshot> = .None
+    error: Option<str> = .None
+    timed_out: bool = false
+    last_read_at: Option<u64> = .None
+    fresh_until: u64 = 0
+    displayed_scenario: Option<Scenario> = .None
+    sequence: u64 = 0
+    revision: u64 = 0
+    break_history: bool = true
+    ranked: Vec<u64> = []
+    history: std.VecDeque<HistoryPoint> = std.VecDeque.new()
+}
+
+priv fn consume_delivery(mut state: Dashboard, move delivery: Delivery) -> bool {
+    let Delivery { sequence, at_ns, revision, scenario, delayed, result } = move delivery
+    if revision != state.settings.revision { return false }
+    match move result {
+        .Err(error) => {
+            state.break_history = true
+            state.error = .Some(sample_error_text(error))
+            state.timed_out = false
+            state.fresh_until = 0
+        }
+        .Ok(snapshot) => {
+            let recovered = state.error.is_some() || state.timed_out
+            state.error = .None
+            state.timed_out = false
+            state.last_read_at = .Some(at_ns)
+            state.fresh_until = at_ns + freshness_window(state.settings.rate)
+            let reset = revision != state.revision
+            if state.paused && !reset { return recovered }
+            if reset {
+                state.history.clear()
+                state.offset = 0
+            }
+            let continuous = !state.break_history && !delayed && !reset && sequence == state.sequence + 1
+            append_point(mut state.history, snapshot, at_ns, continuous)
+            state.snapshot = .Some(move snapshot)
+            state.displayed_scenario = scenario
+            state.sequence = sequence
+            state.revision = revision
+            state.break_history = false
+            rank_processes(mut state)
+        }
+    }
+    true
+}
+
+priv fn freshness_window(rate: Rate) -> u64 {
+    std.num.max(3000000000, interval_ns(rate) * 3)
+}
+
+priv fn update_freshness(mut state: Dashboard, now: u64, rate_changed: bool = false) -> bool {
+    if state.timed_out || state.fresh_until == 0 { return false }
+    if now >= state.fresh_until {
+        state.timed_out = true
+        state.break_history = true
+        return true
+    }
+    if rate_changed && (state.last_read_at is .Some(at)) {
+        let window = freshness_window(state.settings.rate)
+        // A faster rate gets time to deliver, bounded by the prior deadline.
+        state.fresh_until = std.num.max(at + window, std.num.min(state.fresh_until, now + window))
+    }
+    false
+}
+
+priv fn rank_processes(mut state: Dashboard) {
+    state.ranked.clear()
+    let .Some(snapshot) = state.snapshot else { return }
+    for i in 0..snapshot.processes.len() { state.ranked.push(i) }
+    let sort = state.sort
+    state.ranked.sort_by { (a: u64, b: u64) -> Ordering =>
+        let left = snapshot.processes[a]
+        let right = snapshot.processes[b]
+        let order = if sort == .Cpu {
+            if right.cpu_percent < left.cpu_percent { Ordering.Less }
+            else if right.cpu_percent > left.cpu_percent { Ordering.Greater }
+            else { Ordering.Equal }
+        } else {
+            right.resident_bytes.cmp(left.resident_bytes)
+        }
+        if order == .Equal { left.pid.cmp(right.pid) } else { order }
+    }
+}
+
+priv fn process_offset(state: Dashboard) -> u64 {
+    std.num.min(state.offset, counter_delta(state.ranked.len(), state.visible_rows))
+}
+
+priv fn change_rate(rate: Rate, faster: bool) -> Rate {
+    match rate {
+        .Fifth => if faster { .Half } else { .Fifth }
+        .Half => if faster { .One } else { .Fifth }
+        .One => if faster { .Two } else { .Half }
+        .Two => if faster { .Four } else { .One }
+        .Four => if faster { .Four } else { .Two }
+    }
+}
+
+priv fn rate_label(rate: Rate) -> str {
+    match rate {
+        .Fifth => "0.2 Hz"
+        .Half => "0.5 Hz"
+        .One => "1 Hz"
+        .Two => "2 Hz"
+        .Four => "4 Hz"
+    }
+}
+
+priv fn scenario_label(scenario: Scenario) -> str {
+    match scenario {
+        .Everyday => "Everyday"
+        .CpuLoad => "CPU load"
+        .MemoryPressure => "Memory pressure"
+    }
+}

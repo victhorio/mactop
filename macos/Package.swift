@@ -15,10 +15,10 @@ let package = Package(
       name: "MetricsCore",
       dependencies: ["CMactop"],
       linkerSettings: [
-        .unsafeFlags(["-L", repository.appendingPathComponent("target/release").path]),
+        .unsafeFlags(["-L", repository.appendingPathComponent("target/blood-bridge").path]),
+        .linkedFramework("CoreFoundation"),
         .linkedFramework("IOKit"),
         .linkedLibrary("IOReport"),
-        .linkedLibrary("iconv"),
       ]
     ),
     .executableTarget(name: "MactopApp", dependencies: ["MetricsCore"]),

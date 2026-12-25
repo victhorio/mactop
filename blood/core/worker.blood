@@ -1,0 +1,173 @@
+namespace mactop
+
+@derive(Copy, Eq)
+pub enum Rate { Fifth, Half, One, Two, Four }
+
+pub fn interval_ns(rate: Rate) -> u64 {
+    match rate {
+        .Fifth => 5000000000
+        .Half => 2000000000
+        .One => 1000000000
+        .Two => 500000000
+        .Four => 250000000
+    }
+}
+
+pub fn rate_from_milliseconds(milliseconds: u32) -> Option<Rate> {
+    let rates: [Rate; 5] = [.Fifth, .Half, .One, .Two, .Four]
+    let interval = milliseconds.to_u64() * 1000000
+    for rate in rates {
+        if interval_ns(rate) == interval { return .Some(rate) }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum Scenario { Everyday, CpuLoad, MemoryPressure }
+
+@derive(Copy, Eq)
+pub enum Topology { ThreeTiers, EfficiencyPerformance, PerformanceSuper }
+
+@derive(Copy, Eq)
+pub struct Settings {
+    rate: Rate = .One
+    scenario: Scenario = .Everyday
+    topology: Topology = .ThreeTiers
+    revision: u64 = 0
+}
+
+pub struct Delivery {
+    sequence: u64
+    at_ns: u64
+    revision: u64
+    scenario: Option<Scenario> = .None
+    delayed: bool
+    result: Result<Snapshot, SampleError>
+}
+
+pub struct Exchange {
+    settings: Settings
+    latest: Option<Delivery> = .None
+}
+
+// The change channel wakes the worker; settings and readings both live in the slot.
+priv fn worker_settings(slot: std.sync.Mutex<Exchange>) -> Settings {
+    slot.with { mut exchange => exchange.settings }
+}
+
+pub fn change_settings(slot: std.sync.Mutex<Exchange>, changes: std.sync.Channel<()>, settings: Settings) {
+    slot.with { mut exchange => exchange.settings = settings }
+    let _ = changes.try_send(())
+}
+
+pub fn take_delivery(slot: std.sync.Mutex<Exchange>) -> Option<Delivery> {
+    slot.with { mut exchange => std.mem.replace(mut exchange.latest, .None) }
+}
+
+priv fn publish(slot: std.sync.Mutex<Exchange>, move delivery: Delivery) {
+    let _ = slot.with { mut exchange => std.mem.replace(mut exchange.latest, .Some(move delivery)) }
+}
+
+@derive(Copy)
+priv struct Schedule {
+    settings: Settings
+    deadline: u64
+    was_late: bool = false
+}
+
+priv fn revise_schedule(mut schedule: Schedule, settings: Settings, now: u64) {
+    if settings == schedule.settings { return }
+    if settings.revision != schedule.settings.revision {
+        schedule.deadline = now
+        schedule.was_late = false
+    } else if settings.rate != schedule.settings.rate {
+        schedule.was_late = schedule.was_late ||
+            counter_delta(now, schedule.deadline) > interval_ns(schedule.settings.rate)
+        schedule.deadline = now + interval_ns(settings.rate)
+    }
+    schedule.settings = settings
+}
+
+priv fn next_deadline(due: u64, finished: u64, interval: u64) -> u64 {
+    // Stay on cadence and skip past any missed deadlines instead of catching up.
+    finished + interval - (finished - due) % interval
+}
+
+priv fn collect_loop<S: ?Discard + std.Storable>(
+    slot: std.sync.Mutex<Exchange>,
+    changes: std.sync.Channel<()>,
+    mut source: S,
+    mut schedule: Schedule,
+    mut sequence: u64,
+    demo: bool,
+    collect: (mut S, Settings, u64) -> Result<Snapshot, SampleError>,
+    notify: () -> (),
+) needs { std.sys.Clock } {
+    let tick: u64 = 0
+    while !changes.is_closed() {
+        let settings = worker_settings(slot)
+        let now = std.sys.Clock.now()
+        if settings.revision != schedule.settings.revision { tick = 0 }
+        revise_schedule(mut schedule, settings, now)
+        if now < schedule.deadline {
+            changes.recv_timeout(schedule.deadline - now)
+            continue
+        }
+        let due = schedule.deadline
+        let interval = interval_ns(settings.rate)
+        let result = collect(mut source, settings, tick)
+        let at_ns = std.sys.Clock.now()
+        let delayed = schedule.was_late || at_ns - due > interval
+        schedule.deadline = next_deadline(due, at_ns, interval)
+        schedule.was_late = false
+        sequence += 1
+        tick += 1
+        publish(slot, Delivery {
+            sequence, at_ns, revision: settings.revision, delayed, result,
+            scenario: if demo { .Some(settings.scenario) } else { .None },
+        })
+        notify()
+    }
+}
+
+pub fn collect_live(slot: std.sync.Mutex<Exchange>, changes: std.sync.Channel<()>, notify: () -> ()) needs { Darwin, std.sys.Clock, std.mem.Arena } {
+    let sequence: u64 = 0
+    while !changes.is_closed() {
+        let opened = provide { std.mem.Arena } { try open_sampler() }
+        match move opened {
+            .Ok(sampler) => {
+                defer close_sampler(move sampler)
+                let settings = worker_settings(slot)
+                let schedule = Schedule {
+                    settings,
+                    deadline: sampler.primed_at + interval_ns(settings.rate),
+                }
+                collect_loop(slot, changes, mut sampler, mut schedule, mut sequence, false,
+                    { mut s, _, _ => try read_sample(mut s) }, notify)
+                return
+            }
+            .Err(error) => {
+                let at_ns = std.sys.Clock.now()
+                sequence += 1
+                publish(slot, Delivery {
+                    sequence, at_ns, revision: 0, delayed: true, result: .Err(move error),
+                })
+                notify()
+                let retry_at = at_ns + 5000000000
+                while !changes.is_closed() {
+                    let now = std.sys.Clock.now()
+                    if now >= retry_at { break }
+                    changes.recv_timeout(retry_at - now)
+                }
+            }
+        }
+    }
+}
+
+pub fn collect_demo(slot: std.sync.Mutex<Exchange>, changes: std.sync.Channel<()>, notify: () -> ()) needs { std.sys.Clock } {
+    let model = ()
+    let sequence: u64 = 0
+    let schedule = Schedule { settings: worker_settings(slot), deadline: std.sys.Clock.now() }
+    collect_loop(slot, changes, mut model, mut schedule, mut sequence, true,
+        { mut _, settings, tick => .Ok(demo_sample(settings, tick)) }, notify)
+}

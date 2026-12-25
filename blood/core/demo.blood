@@ -1,0 +1,82 @@
+namespace mactop
+
+priv fn demo_wave(tick: u64, phase: f64) -> f64 {
+    std.f64.sin(tick.to_f64() * 0.19 + phase) * 0.65 +
+        std.f64.cos(tick.to_f64() * 0.53 + phase * 1.7) * 0.35
+}
+
+priv fn demo_gib(value: f64) -> u64 {
+    (value * GIB.to_f64()).to_u64()
+}
+
+pub fn demo_sample(settings: Settings, tick: u64) -> Snapshot {
+    let topology: [(TierKind, u64)] = match settings.topology {
+        .ThreeTiers => [(.Efficiency, 4), (.Performance, 6), (.Super, 6)]
+        .EfficiencyPerformance => [(.Efficiency, 4), (.Performance, 8)]
+        .PerformanceSuper => [(.Performance, 10), (.Super, 6)]
+    }
+    let cpu_load = settings.scenario == .CpuLoad
+    let cpu = Vec.with_capacity<CpuTier>(topology.len)
+    let core_count: u64 = 0
+    for entry in topology {
+        let clocks: (f64, f64) = match entry.0 {
+            .Efficiency => (28.0, 2.8)
+            .Performance => (47.0, 4.1)
+            .Super => (72.0, 4.6)
+        }
+        let (base, max) = clocks
+        let load = if cpu_load { 88.0 } else { base }
+        let cores = Vec.with_capacity<f64>(entry.1)
+        for i in 0..entry.1 {
+            let activity = load + demo_wave(tick, i.to_f64() * 0.73 + max) * 17.0 +
+                (i.to_f64() - entry.1.to_f64() / 2.0) * 2.0
+            cores.push(std.f64.clamp(activity, 0.0, 100.0))
+        }
+        core_count += entry.1
+        cpu.push(CpuTier {
+            kind: entry.0, cores,
+            frequency_ghz: .Some(max * (0.67 + demo_wave(tick, max) * 0.12)),
+            max_frequency_ghz: .Some(max),
+        })
+    }
+    let pressure = settings.scenario == .MemoryPressure
+    let app_bytes = demo_gib((if pressure { 18.4 } else { 14.5 }) + demo_wave(tick, 0.0) * 0.35)
+    let wired_bytes = demo_gib(3.8)
+    let compressed_bytes = demo_gib(if pressure { 6.2 } else { 2.7 })
+    let cached_bytes = demo_gib(if pressure { 2.3 } else { 7.2 })
+    let pressure_state: Pressure = if !pressure { .Normal } else if tick % 60 < 16 { .Critical } else { .Warning }
+    let memory = Memory {
+        app_bytes, wired_bytes, compressed_bytes, cached_bytes,
+        free_bytes: 32 * GIB - app_bytes - wired_bytes - compressed_bytes - cached_bytes,
+        pressure: pressure_state,
+        pressure_percent: if pressure { 58 } else { 20 },
+        swap_used_bytes: demo_gib(if pressure { 6.4 } else { 1.4 }),
+        swap_allocated_bytes: (if pressure { 8 } else { 3 }) * GIB,
+        swap_in_bytes_per_sec: if pressure { (1.8 + demo_wave(tick, 2.0)) * MIB.to_f64() } else { 0.0 },
+        swap_out_bytes_per_sec: if pressure { (8.2 + demo_wave(tick, 3.0) * 4.0) * MIB.to_f64() } else { 0.0 },
+    }
+    let entries: [(u32, str, f64, f64)] = [
+        (8241, "OrbStack", 324.5, 6.8), (402, "WindowServer", 24.2, 0.72),
+        (19384, "cargo", 182.4, 1.2), (628, "Google Chrome", 16.8, 3.4),
+        (9012, "rust-analyzer", 48.6, 1.8), (741, "Ghostty", 4.2, 0.24),
+        (375, "kernel_task", 8.7, 0.38), (1854, "Code Helper", 12.4, 1.1),
+        (912, "Finder", 0.8, 0.12), (318, "coreaudiod", 1.2, 0.04),
+        (842, "Slack", 2.1, 0.62), (597, "mds_stores", 3.8, 0.18),
+        (1205, "Safari", 1.4, 0.88), (292, "launchd", 0.1, 0.02),
+        (116, "logd", 0.7, 0.05), (206, "opendirectoryd", 0.3, 0.04),
+        (344, "launchservicesd", 0.4, 0.03), (388, "notifyd", 0.1, 0.01),
+        (514, "distnoted", 0.2, 0.02), (537, "cfprefsd", 0.2, 0.03),
+    ]
+    let processes = Vec.with_capacity<Process>(entries.len)
+    for i in 0..entries.len {
+        let entry = entries[i]
+        let cpu = entry.2 * (1.0 + demo_wave(tick, i.to_f64()) * 0.13) * (if cpu_load { 1.35 } else { 1.0 })
+        let ram = entry.3 * (if pressure && i == 0 { 1.5 } else { 1.0 })
+        processes.push(Process {
+            pid: entry.0, name: entry.1.clone(),
+            cpu_percent: std.f64.min(cpu, core_count.to_f64() * 100.0),
+            resident_bytes: demo_gib(ram),
+        })
+    }
+    Snapshot { machine: "Apple Silicon", cpu_percent: total_cpu(cpu), cpu, memory, processes }
+}

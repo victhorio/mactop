@@ -1,0 +1,12 @@
+Package {
+    name: "mactop.bridge"
+    caps: [.Clock]
+    deps: [Dep { name: "mactop.core", caps: [.Clock], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "mt_blood_create", "mt_blood_run", "mt_blood_prime", "mt_blood_poll",
+            "mt_blood_set_rate", "mt_blood_stop", "mt_blood_destroy",
+            "mt_bridge_ready", "mt_bridge_error", "mt_bridge_prepare", "mt_bridge_tier", "mt_bridge_process",
+        ]
+    }
+}

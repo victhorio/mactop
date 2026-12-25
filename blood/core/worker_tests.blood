@@ -1,0 +1,82 @@
+namespace mactop
+
+test "rate changes preserve overdue gaps and collection skips missed deadlines" {
+    let schedule = Schedule { settings: Settings {}, deadline: 1000000000 }
+    revise_schedule(mut schedule, Settings { rate: .Four }, 1500000000)
+    assert !schedule.was_late
+    assert schedule.deadline == 1750000000
+    revise_schedule(mut schedule, Settings { rate: .Half }, 2200000000)
+    assert schedule.was_late
+    assert schedule.deadline == 4200000000
+    revise_schedule(mut schedule, Settings { rate: .Half, revision: 1 }, 2250000000)
+    assert schedule.deadline == 2250000000 && !schedule.was_late
+    assert next_deadline(1000, 2030, 1000) == 3000
+    assert next_deadline(1000, 4010, 1000) == 5000
+}
+
+test "latest delivery is taken once and replaced by an unread newer result" {
+    let slot = std.sync.Mutex.new(Exchange { settings: Settings {} })
+    defer { let _ = std.sync.Mutex.into_inner(move slot) }
+    publish(slot, worker_test_failure(1))
+    publish(slot, worker_test_failure(2))
+    assert take_delivery(slot) is .Some(delivery) && delivery.sequence == 2
+    assert take_delivery(slot).is_none()
+}
+
+priv fn worker_test_failure(sequence: u64) -> Delivery {
+    Delivery {
+        sequence, at_ns: sequence, revision: 0, delayed: false,
+        result: .Err(.Invalid { message: "fixture" }),
+    }
+}
+
+test "demo worker publishes newer readings and stops while waiting for the next interval" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let slot = std.sync.Mutex.new(Exchange { settings: Settings { rate: .Four } })
+        defer { let _ = std.sync.Mutex.into_inner(move slot) }
+        let changes = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move changes)
+        let ready = std.sync.Channel.new<()>(4)
+        defer std.sync.Channel.release(move ready)
+        scope {
+            let task = fork {
+                collect_demo(slot, changes, { => let _ = ready.try_send(()) })
+            }
+            let first = ready.recv_timeout(3000000000).is_ok()
+            let next = ready.recv_timeout(3000000000).is_ok()
+            let newest = take_delivery(slot)
+            change_settings(slot, changes, Settings {
+                rate: .Fifth, scenario: .MemoryPressure, revision: 1,
+            })
+            let deadline = std.sys.Clock.now() + 3000000000
+            let revised: Option<Delivery> = .None
+            while std.sys.Clock.now() < deadline {
+                if !ready.recv_timeout(counter_delta(deadline, std.sys.Clock.now())).is_ok() { break }
+                let pending = take_delivery(slot)
+                if pending is .Some(delivery) && delivery.revision == 1 {
+                    revised = move pending
+                    break
+                }
+            }
+            let before_stop = std.sys.Clock.now()
+            std.sync.Channel.close(changes)
+            std.tasks.Task.join_ok(move task)
+            let elapsed = std.sys.Clock.now() - before_stop
+
+            assert first && next
+            assert elapsed < 1500000000
+            let .Some(delivery) = newest else {
+                assert false
+                return
+            }
+            assert delivery.sequence >= 2 && delivery.revision == 0
+            let .Some(replaced) = revised else {
+                assert false
+                return
+            }
+            assert replaced.revision == 1 && replaced.sequence > delivery.sequence
+            assert replaced.scenario == .Some(.MemoryPressure)
+            assert replaced.result is .Ok(snapshot) && snapshot.memory.pressure == .Critical
+        }
+    }
+}

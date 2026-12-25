@@ -1,0 +1,71 @@
+namespace mactop
+
+priv const HELP: str = "mactop — Apple Silicon monitor\n\nRun without arguments for a live dashboard. Press ? for controls.\n  --demo      Use deterministic demo readings, including with --sample\n  --sample    Print one snapshot as indented JSON and exit\n  --json      With --sample, emit compact JSON\n  -h, --help  Show this help\n\nMinimum terminal size: 80 columns × 24 rows. No sudo required.\n"
+
+priv extern service SampleOutput {
+    fn write(bytes: [u8]) -> i32 = "mt_write_sample"
+    fn is_tty(fd: i32) -> i32 = "isatty"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, Darwin, SampleOutput, std.mem.Arena } {
+        let sampling = false
+        let json = false
+        let demo = false
+        for arg in std.os.args() {
+            match arg {
+                "--help" | "-h" => return write_output(HELP)
+                "--sample" => sampling = true
+                "--json" => json = true
+                "--demo" => demo = true
+                _ => {
+                    std.sys.Stdio.eprintln("mactop: unknown argument $arg; see --help")
+                    return 2
+                }
+            }
+        }
+        if !sampling {
+            if json {
+                std.sys.Stdio.eprintln("mactop: --json requires --sample")
+                return 2
+            }
+            if SampleOutput.is_tty(0) != 1 || SampleOutput.is_tty(1) != 1 {
+                std.sys.Stdio.eprintln("mactop: the dashboard needs a terminal; use --sample for one reading")
+                return 2
+            }
+            provide { std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks } {
+                return run_dashboard(demo)
+            }
+        }
+        let snapshot = if demo { demo_sample(Settings {}, 0) } else {
+            let sampled = try sample_once()
+            match move sampled {
+                .Ok(snapshot) => snapshot
+                .Err(error) => {
+                    std.sys.Stdio.eprintln("mactop: ${sample_error_text(error)}")
+                    return 1
+                }
+            }
+        }
+        let out = if json {
+            std.json.encode(snapshot)
+        } else {
+            let bytes = std.bytes.Bytes.new()
+            std.json.encode_pretty_into(snapshot, std.json.PrettyOptions {}, mut bytes)
+            bytes.to_str() catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("mactop: could not encode the sample")
+                    return 1
+                }
+            }
+        }
+        write_output("$out\n")
+    }
+}
+
+priv fn write_output(text: str) -> u8 needs { SampleOutput, std.sys.Stdio } {
+    let status = SampleOutput.write(text)
+    if status == 0 { return 0 }
+    std.sys.Stdio.eprintln("mactop: writing stdout failed (native status $status)")
+    1
+}

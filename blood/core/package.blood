@@ -1,0 +1,20 @@
+Package {
+    name: "mactop.core"
+    caps: [.Clock]
+    test_caps: [.Clock, .Scheduler]
+    test_deps: [Dep { name: "mactop.test_support", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "mt_sysctl_u32", "mt_sysctl_text", "mt_hardware", "mt_uptime_ns", "mt_host_open",
+            "mt_host_close", "mt_vm", "mt_list_pids", "mt_process",
+            "mt_cpu_open", "mt_cpu_close", "mt_cpu_capture", "mt_cpu_release_delta", "mt_cpu_channel_name",
+            "mt_cpu_state_count", "mt_cpu_state_name", "mt_cpu_residency",
+            "mt_registry_open", "mt_registry_release", "mt_registry_next", "mt_property_bytes",
+            "mt_test_counter_layout",
+        ]
+        macos: Link {
+            c_sources: ["darwin/system.c", "darwin/cpu.c"]
+            include_dirs: ["darwin"]
+        }
+    }
+}

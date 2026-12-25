@@ -2,7 +2,7 @@
 set -euo pipefail
 root="$(dirname "$(dirname "$(realpath "$0")")")"
 configuration="${1:-debug}"
-MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --manifest-path "$root/Cargo.toml" --release --lib
+"$root/scripts/build-blood-bridge"
 swift build --package-path "$root/macos" --configuration "$configuration"
 binary_directory="$(swift build --package-path "$root/macos" --configuration "$configuration" --show-bin-path)"
 bundle="$root/macos/.build/Mactop.app"

@@ -1,0 +1,237 @@
+namespace mactop
+
+priv const MIN_COLS: u16 = 80
+priv const MIN_ROWS: u16 = 24
+priv const SUMMARY_ROWS: u16 = 9
+
+priv fn dashboard_draw(mut state: Dashboard, mut view: tui.View<DashboardEvent>) {
+    let cols = view.width()
+    let rows = view.height()
+    if cols < MIN_COLS || rows < MIN_ROWS {
+        state.visible_rows = 0
+        view.col(padding: .all(1)) { mut v =>
+            v.text("mactop", bold: true)
+            v.text("Resize to at least 80 × 24 · q quits")
+        }
+        return
+    }
+
+    // The process header and footer each take one row; the table has one header row.
+    state.visible_rows = (rows - (if state.expanded { 3 } else { SUMMARY_ROWS + 3 })).to_u64()
+    view.col(width: .Fill, height: .Fill, padding: .x(1)) { mut v =>
+        if state.snapshot is .Some(snapshot) {
+            if !state.expanded { draw_summary(mut v, snapshot, state.history, cols) }
+            draw_processes(mut v, snapshot, state)
+        } else {
+            v.col(height: .Fill, padding: .y(1)) { mut v =>
+                v.text("mactop", bold: true)
+                if state.error is .Some(error) {
+                    v.text_untrusted(error, foreground: v.theme.danger.foreground)
+                    v.text("Retrying native readings…", dim: true)
+                } else {
+                    v.text("Measuring CPU, memory, swap, and processes…", dim: true)
+                }
+            }
+        }
+        draw_footer(mut v, state)
+    }
+    match state.overlay {
+        .None => ()
+        .Help => draw_help(mut view, state)
+        .Rate => draw_frequency(mut view, state.settings.rate)
+    }
+}
+
+priv fn draw_summary(mut view: tui.View<DashboardEvent>, snapshot: Snapshot, history: std.VecDeque<HistoryPoint>, cols: u16) {
+    let tier_width = (cols.to_u64() - 6) / 2
+    let chart_width = std.num.min((cols.to_u64() - 14) / 2, 56)
+    let longest_tier: u64 = 0
+    for tier in snapshot.cpu { longest_tier = std.num.max(longest_tier, tier.cores.len()) }
+    view.row(width: .Fill, height: .fixed(SUMMARY_ROWS), gap: 4, padding: .y(1)) { mut v =>
+        v.col(width: .Fill) { mut v =>
+            v.text("CPU  ${percent(snapshot.cpu_percent)} active", bold: true)
+            for tier in snapshot.cpu { draw_tier(mut v, tier, tier_width, longest_tier) }
+            draw_trend(mut v, history, .Cpu, chart_width)
+        }
+        v.col(width: .Fill) { mut v =>
+            draw_memory(mut v, snapshot.memory, history, chart_width)
+        }
+    }
+}
+
+priv fn draw_tier(mut v: tui.View<DashboardEvent>, tier: CpuTier, width: u64, longest_tier: u64) {
+    let label = match tier.kind {
+        .Efficiency => "E"
+        .Performance => "P"
+        .Super => "S"
+    }
+    let color = match tier.kind {
+        .Efficiency => v.theme.ok.foreground
+        .Performance => v.theme.accent.foreground
+        .Super => tui.Color.ansi(5)
+    }
+    let sum: f64 = 0.0
+    let levels = std.bytes.Bytes.new()
+    let count = tier.cores.len()
+    let clock = if tier.frequency_ghz is .Some(ghz) { std.text.fmt_f64_fixed(ghz, 2) } else { "—" }
+    let max = if tier.max_frequency_ghz is .Some(ghz) { std.text.fmt_f64_fixed(ghz, 2) } else { "—" }
+    let detail = "$clock/$max GHz · $count"
+    // Reserve the label, percentage, and gaps before allocating cells to cores.
+    let cells = std.num.min(longest_tier, counter_delta(width, 8 + ui.tokens.str_width_with(detail, v.width_method)))
+    let shown = if count > cells { counter_delta(cells, 1) } else { count }
+    for i in 0..count {
+        let core = tier.cores[i]
+        sum += core
+        if i < shown {
+            levels.push_str(LEVELS[std.f64.ceil(core * 0.08).to_u64()])
+        }
+    }
+    if count > shown && cells > 0 { levels.push_str("…") }
+    let activity = if count > 0 { percent(sum / count.to_f64()) } else { "—" }
+    let cores = levels.into_str() ?? ""
+    v.row(gap: 1, width: .Fill) { mut v =>
+        v.text(label, bold: true, foreground: color)
+        v.text(activity, width: .fixed(4), align: .End)
+        v.text(cores, width: .fixed(cells.to_u16()), foreground: color)
+        v.text(detail, dim: true, width: .Fill)
+    }
+}
+
+priv fn draw_memory(mut v: tui.View<DashboardEvent>, m: Memory, history: std.VecDeque<HistoryPoint>, chart_width: u64) {
+    let used = used_memory(m)
+    let available = available_memory(m)
+    let pressure = match m.pressure {
+        .Normal => "Normal"
+        .Warning => "Elevated"
+        .Critical => "Critical"
+    }
+    let paging = m.swap_in_bytes_per_sec > 0.0 || m.swap_out_bytes_per_sec > 0.0
+    v.text("MEMORY  ${percent(memory_percent(m))} in use", bold: true)
+    v.row(width: .Fill, justify: .SpaceBetween) { mut v =>
+        v.text("${gib(used)} / ${gib(used + available)}")
+        v.text(pressure, dim: m.pressure == .Normal, foreground: if m.pressure == .Normal {
+            tui.Color.default()
+        } else if m.pressure == .Warning { v.theme.warn.foreground } else { v.theme.danger.foreground })
+    }
+    v.text("${gib(available)} available · ${gib(m.cached_bytes)} cache", dim: true)
+    draw_trend(mut v, history, .Ram, chart_width)
+    v.text("Swap ${gib(m.swap_used_bytes)} · ${if paging { "Paging" } else { "Idle" }}", bold: true)
+    v.text("In ${size_rate(m.swap_in_bytes_per_sec)}   Out ${size_rate(m.swap_out_bytes_per_sec)}", dim: !paging)
+    let half = if chart_width > 3 { (chart_width - 3) / 2 } else { 1 }
+    let ins = history_buckets(history, .SwapIn, half)
+    let outs = history_buckets(history, .SwapOut, half)
+    let peak: f64 = 0.0
+    for value in ins { peak = std.f64.max(peak, value) }
+    for value in outs { peak = std.f64.max(peak, value) }
+    if peak > 0.0 {
+        let scale = std.f64.max(MIB.to_f64(), peak)
+        v.row(gap: 3) { mut v =>
+            v.text(history_line(ins, scale), foreground: v.theme.ok.foreground)
+            v.text(history_line(outs, scale), foreground: v.theme.warn.foreground)
+        }
+    }
+}
+
+priv fn draw_trend(mut v: tui.View<DashboardEvent>, history: std.VecDeque<HistoryPoint>, series: Series, width: u64) {
+    v.row(gap: 1) { mut v =>
+        v.text("60s", dim: true)
+        v.text(history_line(history_buckets(history, series, width), 100.0), foreground: v.theme.accent.foreground)
+    }
+}
+
+priv fn draw_processes(mut v: tui.View<DashboardEvent>, snapshot: Snapshot, state: Dashboard) {
+    let offset = process_offset(state)
+    let count = state.ranked.len()
+    let end = std.num.min(count, offset + state.visible_rows)
+    let first = if count == 0 { 0 } else { offset + 1 }
+    let order = if state.sort == .Cpu { "CPU ↓" } else { "Memory ↓" }
+    v.col(width: .Fill, height: .Fill, clip: true) { mut v =>
+        v.row(width: .Fill, justify: .SpaceBetween) { mut v =>
+            v.text("PROCESSES", bold: true)
+            v.text("$first–$end / $count  ·  $order", dim: true)
+        }
+        v.row(width: .Fill, gap: 2) { mut v =>
+            v.text("PID", width: .fixed(7), dim: true)
+            v.text("PROCESS", width: .Fill, dim: true)
+            v.text("CPU %", width: .fixed(8), align: .End, dim: true)
+            v.text("MEMORY", width: .fixed(12), align: .End, dim: true)
+        }
+        for i in offset..end {
+            let process = snapshot.processes[state.ranked[i]]
+            v.row(width: .Fill, gap: 2) { mut v =>
+                v.text("${process.pid}", width: .fixed(7), dim: true)
+                v.text_untrusted(process.name, width: .Fill)
+                v.text(std.text.fmt_f64_fixed(process.cpu_percent, 1), width: .fixed(8), align: .End,
+                    bold: state.sort == .Cpu)
+                v.text(size_label(process.resident_bytes.to_f64()), width: .fixed(12), align: .End,
+                    bold: state.sort == .Memory)
+            }
+        }
+    }
+}
+
+priv fn draw_footer(mut v: tui.View<DashboardEvent>, state: Dashboard) {
+    let stale = state.error.is_some() || state.timed_out
+    let label = if state.error.is_some() { "STALE · collection error" }
+        else if state.timed_out { "STALE · no recent reading" }
+        else if state.paused { "PAUSED" }
+        else if state.displayed_scenario is .Some(scenario) { "DEMO · ${scenario_label(scenario)}" }
+        else if state.demo { "DEMO" }
+        else if state.snapshot is .Some(snapshot) { snapshot.machine.clone() }
+        else { "LIVE" }
+    v.row(width: .Fill, justify: .SpaceBetween) { mut v =>
+        v.text_untrusted("$label · ${rate_label(state.settings.rate)}", dim: !stale,
+            foreground: if stale { v.theme.danger.foreground } else { tui.Color.default() })
+        v.row(gap: 2) { mut v =>
+            v.text("p processes", dim: true)
+            v.text("? help")
+            v.on_click(.Help)
+            v.text("q quit", dim: true)
+        }
+    }
+}
+
+priv fn draw_help(mut v: tui.View<DashboardEvent>, state: Dashboard) {
+    v.overlay("help", padding: .all(1), border: .Rounded, border_color: v.theme.border,
+        background: v.theme.base, width: .fixed(58)) { mut v =>
+        v.text("Keyboard shortcuts", bold: true)
+        v.text("p  Expand / collapse processes")
+        v.text("c / m  Sort by CPU / memory")
+        v.text("↑ ↓ / j k  Scroll processes")
+        v.text("space  Pause / resume  ·  f  Frequency  ·  q  Quit")
+        if state.demo { v.text("d  Next demo scenario  ·  t  Next demo topology") }
+        v.text("Process CPU: 100% = one core", dim: true)
+        v.text("GHz: active interval average / maximum", dim: true)
+        v.text("RAM in use = app + wired + compressed", dim: true)
+        if state.error is .Some(error) {
+            v.text_untrusted(error, foreground: v.theme.danger.foreground, wrap: true, width: .Fill)
+        }
+        v.text("Any key closes", dim: true)
+    }
+    v.on_backdrop_click(.Dismiss)
+}
+
+priv fn draw_frequency(mut v: tui.View<DashboardEvent>, rate: Rate) {
+    v.overlay("frequency", padding: .all(1), border: .Rounded, border_color: v.theme.border,
+        background: v.theme.base, width: .fixed(36)) { mut v =>
+        v.text("Update frequency", bold: true)
+        v.text(rate_label(rate))
+        v.text("+ faster  ·  − slower  ·  x close", dim: true)
+    }
+    v.on_backdrop_click(.Dismiss)
+}
+
+priv fn percent(value: f64) -> str { "${std.text.fmt_f64_fixed(value, 0)}%" }
+
+priv fn gib(bytes: u64) -> str { "${std.text.fmt_f64_fixed(bytes.to_f64() / GIB.to_f64(), 1)} GiB" }
+
+priv fn size_rate(value: f64) -> str {
+    if value >= MIB.to_f64() { return "${size_label(value)}/s" }
+    if value >= 1024.0 { return "${std.text.fmt_f64_fixed(value / 1024.0, 0)} KiB/s" }
+    "${std.text.fmt_f64_fixed(value, 0)} B/s"
+}
+
+priv fn size_label(value: f64) -> str {
+    if value >= GIB.to_f64() { return gib(value.to_u64()) }
+    "${std.text.fmt_f64_fixed(value / MIB.to_f64(), 0)} MiB"
+}

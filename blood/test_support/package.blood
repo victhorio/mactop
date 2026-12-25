@@ -1,0 +1,11 @@
+Package {
+    name: "mactop.test_support"
+    ffi: Ffi {
+        symbols: ["mt_test_self_cpu_ns", "getpid"]
+        macos: Link {
+            c_sources: ["test_support.c"]
+            frameworks: ["CoreFoundation", "IOKit"]
+            libs: ["IOReport"]
+        }
+    }
+}

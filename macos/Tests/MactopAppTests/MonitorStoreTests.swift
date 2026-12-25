@@ -151,6 +151,8 @@ import Testing
 
 @Test @MainActor func frequencyChangesRescheduleCollectionAndInterruptTheOldWait() async throws {
   let store = MonitorStore(demo: true)
+  var reportedStale = false
+  let observation = store.$state.sink { reportedStale = reportedStale || $0.isStale }
   store.setFrequency(.fifth)
   store.start()
   let initialDeadline = ContinuousClock.now + .seconds(5)
@@ -159,7 +161,7 @@ import Testing
   }
   let initialSequence = store.reading?.sequence
   #expect(initialSequence == 0)
-  try await Task.sleep(for: .milliseconds(1300))
+  try await Task.sleep(for: .milliseconds(3700))
   #expect(
     store.reading?.sequence == initialSequence, "0.2 Hz must slow collection, not just the UI")
 
@@ -171,7 +173,7 @@ import Testing
   #expect((store.reading?.sequence ?? 0) >= 4, "A faster rate must interrupt the five-second wait")
   #expect(store.reading?.reset == false, "Rate changes must not restart the sampler")
   #expect(store.error == nil)
-  #expect(!store.isStale)
+  #expect(!reportedStale, "Speeding up a healthy slow sampler must not mark it stale")
 
   store.setFrequency(.fifth)
   try await Task.sleep(for: .milliseconds(200))
@@ -180,6 +182,7 @@ import Testing
   #expect(store.reading?.sequence == slowSequence)
   let stoppingAt = ContinuousClock.now
   await store.stop()
+  withExtendedLifetime(observation) {}
   #expect(stoppingAt.duration(to: .now) < .seconds(1), "Quit must interrupt a slow update wait")
 }
 

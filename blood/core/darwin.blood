@@ -1,0 +1,76 @@
+namespace mactop
+
+@repr(C)
+@derive(Copy)
+priv struct Hardware {
+    memory_bytes: u64 = 0
+    page_bytes: u64 = 0
+    timebase_numerator: u32 = 0
+    timebase_denominator: u32 = 0
+}
+
+@repr(C)
+priv struct VmCounters {
+    at_ns: u64 = 0
+    internal_pages: u64 = 0
+    purgeable_pages: u64 = 0
+    compressor_pages: u64 = 0
+    external_pages: u64 = 0
+    free_pages: u64 = 0
+    speculative_pages: u64 = 0
+    swap_ins: u64 = 0
+    swap_outs: u64 = 0
+    swap_used_bytes: u64 = 0
+    swap_allocated_bytes: u64 = 0
+    pressure_level: u32 = 0
+    available_percent: u32 = 0
+}
+
+@repr(C)
+@derive(Copy)
+priv struct ProcessCounters {
+    started_seconds: u64 = 0
+    started_microseconds: u64 = 0
+    user_ticks: u64 = 0
+    system_ticks: u64 = 0
+    at_ns: u64 = 0
+    resident_bytes: u64 = 0
+}
+
+pub shareable extern service Darwin {
+    fn sysctl_u32(name: std.ffi.CStr, @ptr mut out: [u32]) -> i32 = "mt_sysctl_u32"
+    fn sysctl_text(name: std.ffi.CStr, mut out: [u8]) -> i32 = "mt_sysctl_text"
+    fn hardware(mut out: Hardware) -> i32 = "mt_hardware"
+    fn uptime_ns() -> u64 = "mt_uptime_ns"
+    fn host_open() -> u32 = "mt_host_open"
+    fn host_close(host: u32) = "mt_host_close"
+    fn vm(host: u32, mut out: VmCounters) -> i32 = "mt_vm"
+    fn list_pids(mut out: [i32]) -> i32 = "mt_list_pids"
+    fn process(pid: i32, mut out: ProcessCounters, mut name: [u8]) -> i32 = "mt_process"
+    fn cpu_open() -> Option<std.ffi.Ptr<u8>> = "mt_cpu_open"
+    fn cpu_close(cpu: std.ffi.Ptr<u8>) = "mt_cpu_close"
+    fn cpu_capture(cpu: std.ffi.Ptr<u8>) -> i32 = "mt_cpu_capture"
+    fn cpu_release_delta(cpu: std.ffi.Ptr<u8>) = "mt_cpu_release_delta"
+    fn cpu_channel_name(cpu: std.ffi.Ptr<u8>, index: u32, mut out: [u8]) -> i32 = "mt_cpu_channel_name"
+    fn cpu_state_count(cpu: std.ffi.Ptr<u8>, index: u32) -> i32 = "mt_cpu_state_count"
+    fn cpu_state_name(cpu: std.ffi.Ptr<u8>, index: u32, state: i32, mut out: [u8]) -> i32 = "mt_cpu_state_name"
+    fn cpu_residency(cpu: std.ffi.Ptr<u8>, index: u32, state: i32) -> i64 = "mt_cpu_residency"
+    fn registry_open() -> u32 = "mt_registry_open"
+    fn registry_release(object: u32) = "mt_registry_release"
+    fn registry_next(iterator: u32) -> u32 = "mt_registry_next"
+    fn property_bytes(entry: u32, name: std.ffi.CStr, mut out: [u8]) -> i32 = "mt_property_bytes"
+}
+
+priv fn sysctl_u32(name: std.ffi.CStr, label: str) -> u32 needs { Darwin } fails { SampleError } {
+    let out: [u32; 1] = [0]
+    check_status(Darwin.sysctl_u32(name, mut out), label)?
+    out[0]
+}
+
+priv fn sysctl_text(name: std.ffi.CStr, label: str) -> str needs { Darwin } fails { SampleError } {
+    let out: [u8; 256] = [0; 256]
+    let count = count_or_error(Darwin.sysctl_text(name, mut out), label)?
+    std.text.from_utf8_slice(out[0..count]) catch {
+        std.Malformed { .. } => fail .Invalid { message: "invalid UTF-8 in $label" }
+    }
+}

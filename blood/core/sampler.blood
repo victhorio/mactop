@@ -1,0 +1,76 @@
+namespace mactop
+
+// Owned by one caller. Native reads never wait for the next sampling deadline.
+priv linear struct Sampler {
+    cpu: std.ffi.Ptr<u8>
+    host: u32
+    hardware: Hardware
+    machine: str
+    tiers: Vec<TierSpec>
+    vm: VmCounters
+    processes: ProcessScan
+    primed_at: u64
+}
+
+priv fn read_vm(host: u32) -> VmCounters needs { Darwin } fails { SampleError } {
+    let raw = VmCounters {}
+    check_status(Darwin.vm(host, mut raw), "Mach VM, swap, or pressure counters")?
+    raw
+}
+
+priv fn open_sampler() -> Sampler needs { Darwin, std.sys.Clock, std.mem.Arena } fails { SampleError } {
+    let .Some(cpu) = Darwin.cpu_open() else {
+        fail .Invalid { message: "no native CPU residency channels available" }
+    }
+    errdefer Darwin.cpu_close(cpu)
+    count_or_error(Darwin.cpu_capture(cpu), "IOReport CPU baseline")?
+    let primed_at = std.sys.Clock.now()
+
+    let host = Darwin.host_open()
+    if host == 0 { fail .Invalid { message: "cannot open the Mach host port" } }
+    errdefer Darwin.host_close(host)
+    let vm = read_vm(host)?
+    let hardware = Hardware {}
+    check_status(Darwin.hardware(mut hardware), "physical memory, page size, or Mach timebase")?
+    let machine = sysctl_text(c"machdep.cpu.brand_string", "machdep.cpu.brand_string")?
+    let tiers = cpu_tiers()?
+    let processes = open_process_scan(hardware)?
+    scan_processes(mut processes, .Baseline)?
+    Sampler { cpu, host, hardware, machine, tiers, vm, processes, primed_at }
+}
+
+priv fn read_sample(mut sampler: Sampler) -> Snapshot needs { Darwin } fails { SampleError } {
+    let cpu = read_cpu(sampler.cpu, sampler.tiers)?
+    let vm = read_vm(sampler.host)?
+    let memory = memory_reading(sampler.hardware, vm, sampler.vm)?
+    // Each source advances on a valid read. The caller sees only full snapshots.
+    sampler.vm = move vm
+    let processes = scan_processes(mut sampler.processes, .Snapshot)?
+    Snapshot {
+        machine: sampler.machine.clone(),
+        cpu_percent: total_cpu(cpu),
+        cpu,
+        memory,
+        processes,
+    }
+}
+
+priv fn close_sampler(move sampler: Sampler) needs { Darwin } {
+    let Sampler { cpu, host, .. } = move sampler
+    Darwin.host_close(host)
+    Darwin.cpu_close(cpu)
+}
+
+priv const SAMPLE_WINDOW_NS: u64 = 1000000000
+
+priv fn wait_for_sample(baseline_at: u64) needs { std.sys.Clock } {
+    let elapsed = counter_delta(std.sys.Clock.now(), baseline_at)
+    std.time.sleep(std.time.nanos(counter_delta(SAMPLE_WINDOW_NS, elapsed)))
+}
+
+pub fn sample_once() -> Snapshot needs { Darwin, std.sys.Clock, std.mem.Arena } fails { SampleError } {
+    let sampler = open_sampler()?
+    defer close_sampler(move sampler)
+    wait_for_sample(sampler.primed_at)
+    read_sample(mut sampler)?
+}

@@ -7,9 +7,16 @@ DVFS table interpretation are based on research and implementation in
 [macmon](https://github.com/vladkens/macmon), revision
 `9c6b7398eacffc700597d2419f1c5731a7da14c5`.
 
-MIT License
+## Blood
+
+The binaries include the runtime, standard library, and packages from
+[Blood](https://github.com/anomalyco/blood), v0.0.22.
+
+## MIT License
 
 Copyright (c) 2024 vladkens
+
+Copyright (c) 2026 Anomaly
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -41,5 +48,3 @@ SOFTWARE.
 - Apple's [IOKitUser](https://github.com/apple-oss-distributions/IOKitUser) and
   [XNU](https://github.com/apple-oss-distributions/xnu): native API definitions
   and memory-accounting semantics.
-
-Rust dependencies retain their own license files in their distributed packages.

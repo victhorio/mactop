@@ -1,0 +1,118 @@
+namespace mactop
+
+priv fn demo_delivery(sequence: u64, at_seconds: u64, settings: Settings = Settings {}) -> Delivery {
+    Delivery {
+        sequence, at_ns: at_seconds * 1000000000, revision: settings.revision, delayed: false,
+        scenario: .Some(settings.scenario),
+        result: .Ok(demo_sample(settings, sequence)),
+    }
+}
+
+test "a dropped or failed sample leaves a gap while later readings recover" {
+    let state = Dashboard { demo: false }
+    assert consume_delivery(mut state, demo_delivery(1, 5))
+    assert consume_delivery(mut state, demo_delivery(2, 15))
+    assert consume_delivery(mut state, demo_delivery(4, 45))
+    let failed = Delivery {
+        sequence: 5, at_ns: 50000000000, revision: 0, delayed: false,
+        result: .Err(.Invalid { message: "read failed" }),
+    }
+    assert consume_delivery(mut state, move failed)
+    assert state.error == .Some("read failed")
+    assert state.sequence == 4 && state.history.len() == 3
+    assert consume_delivery(mut state, demo_delivery(6, 60))
+    assert state.error.is_none()
+    let buckets = history_buckets(state.history, .Cpu, 60)
+    assert buckets[0] < 0.0 && buckets[5] >= 0.0 && buckets[10] >= 0.0
+    assert buckets[30] < 0.0 && buckets[45] >= 0.0 && buckets[55] < 0.0 && buckets[59] >= 0.0
+    let ram = history_buckets(state.history, .Ram, 60)
+    assert ram[10] > 0.0 && ram[30] < 0.0 && ram[55] < 0.0
+}
+
+test "the newest demo revision resets history even while paused" {
+    let state = Dashboard { demo: true }
+    assert consume_delivery(mut state, demo_delivery(1, 1))
+    state.paused = true
+    assert !consume_delivery(mut state, demo_delivery(2, 2))
+    state.settings.revision = 1
+    state.settings.scenario = .MemoryPressure
+    assert !consume_delivery(mut state, demo_delivery(3, 3))
+    assert consume_delivery(mut state, demo_delivery(5, 5, state.settings))
+    assert state.history.len() == 1 && state.paused && state.revision == 1
+}
+
+test "the 80 by 24 dashboard fits metrics and a scrollable process table" {
+    let state = Dashboard { demo: true }
+    consume_delivery(mut state, demo_delivery(1, 1))
+    let app = tui.TestApp.new<DashboardEvent>(80, 24)
+    app.draw { mut v => dashboard_draw(mut state, mut v) }
+    assert app.contains("CPU")
+    assert app.contains("MEMORY")
+    assert app.contains("available")
+    assert app.contains("Swap")
+    assert app.contains("OrbStack")
+    assert app.contains("1–12 / 20")
+    assert app.contains("q quit")
+}
+
+test "CPU and swap intervals end at the correct bucket, including the left edge" {
+    let history = std.VecDeque.new<HistoryPoint>()
+    let samples: [(u64, f64, f64)] = [(0, 0.0, 0.0), (1, 90.0, 90.0), (11, 70.0, 42.0), (61, 0.0, 0.0)]
+    for sample in samples {
+        let (seconds, cpu, swap) = sample
+        let snapshot = demo_sample(Settings {}, 0)
+        snapshot.cpu_percent = cpu
+        snapshot.memory.swap_in_bytes_per_sec = swap
+        append_point(mut history, snapshot, seconds * 1000000000, seconds != 0)
+    }
+    let cpu = history_buckets(history, .Cpu, 12)
+    let swap = history_buckets(history, .SwapIn, 12)
+    assert cpu[0] == 70.0 && cpu[1] == 70.0 && cpu[2] == 0.0
+    assert swap[0] == 42.0 && swap[1] == 42.0 && swap[2] == 0.0
+}
+
+test "a wide dashboard shows all cores and keeps the label of the displayed demo" {
+    let state = Dashboard { demo: true }
+    let settings = Settings {}
+    let snapshot = demo_sample(settings, 0)
+    snapshot.cpu[1].cores = Vec.filled(12, 100.0)
+    assert consume_delivery(mut state, Delivery {
+        sequence: 1, at_ns: 1000000000, revision: 0, delayed: false,
+        scenario: .Some(.Everyday), result: .Ok(move snapshot),
+    })
+    state.settings.revision = 1
+    state.settings.scenario = .MemoryPressure
+    let app = tui.TestApp.new<DashboardEvent>(180, 54)
+    app.draw { mut v => dashboard_draw(mut state, mut v) }
+    assert app.contains("████████████")
+    assert app.contains("DEMO · Everyday") && !app.contains("DEMO · Memory pressure")
+    assert consume_delivery(mut state, demo_delivery(2, 2, state.settings))
+    app.draw { mut v => dashboard_draw(mut state, mut v) }
+    assert app.contains("DEMO · Memory pressure")
+}
+
+test "freshness follows live deliveries while pause freezes the reading" {
+    let state = Dashboard { demo: true }
+    assert consume_delivery(mut state, demo_delivery(1, 1))
+    assert !update_freshness(mut state, 3999999999)
+    state.paused = true
+    assert update_freshness(mut state, 4000000000) && state.timed_out
+    state.settings.rate = .Fifth
+    assert !update_freshness(mut state, 4000000001, true) && state.timed_out
+    assert consume_delivery(mut state, demo_delivery(2, 5, state.settings))
+    assert !state.timed_out && state.sequence == 1 && state.last_read_at == .Some(5000000000)
+    assert state.fresh_until == 20000000000
+}
+
+test "speeding up a healthy slow sampler gives it time to deliver" {
+    let state = Dashboard { demo: true, settings: Settings { rate: .Fifth } }
+    assert consume_delivery(mut state, demo_delivery(1, 1, state.settings))
+    state.settings.rate = .One
+    assert !update_freshness(mut state, 4700000000, true)
+    assert state.fresh_until == 7700000000 && !state.timed_out
+    state.settings.rate = .Four
+    assert !update_freshness(mut state, 7000000000, true)
+    assert !update_freshness(mut state, 7699999999)
+    state.settings.rate = .Fifth
+    assert update_freshness(mut state, 7700000000, true) && state.timed_out
+}

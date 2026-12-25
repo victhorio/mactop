@@ -1,0 +1,169 @@
+namespace mactop
+
+priv fn run_dashboard(demo: bool) -> u8 needs {
+    std.sys.Env, std.sys.Stdio, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
+    Darwin, terminal.TermWakeSys, std.tasks.Tasks, std.mem.Arena, std.sys.Clock,
+} {
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    if !wake.is_open() {
+        std.sys.Stdio.eprintln("mactop: cannot open terminal wake channel")
+        return 1
+    }
+    let waker = wake.waker()
+    let inbox = std.sync.Channel.new<DashboardEvent>(1)
+    defer std.sync.Channel.release(move inbox)
+    let settings = Settings {}
+    let slot = std.sync.Mutex.new(Exchange { settings })
+    defer { let _ = std.sync.Mutex.into_inner(move slot) }
+    let changes = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move changes)
+    let timer = std.sync.Mutex.new<u64>(0)
+    defer { let _ = std.sync.Mutex.into_inner(move timer) }
+    let timer_changes = std.sync.Channel.new<()>(1)
+    defer std.sync.Channel.release(move timer_changes)
+    let state = Dashboard { demo, settings }
+    let config = tui.RunConfig { title: "mactop" }
+    let runtime = tui.Runtime.new<DashboardEvent>(MIN_COLS, MIN_ROWS, .Dark, terminal.caps_from_env(), config)
+    scope {
+        let task = fork {
+            provide { std.mem.Arena } {
+                if demo {
+                    collect_demo(slot, changes, { => notify_dashboard(inbox, waker) })
+                } else {
+                    collect_live(slot, changes, { => notify_dashboard(inbox, waker) })
+                }
+            }
+        }
+        let freshness = fork {
+            watch_freshness(timer, timer_changes, { => notify_dashboard(inbox, waker) })
+        }
+        let status = tui.run(
+            mut runtime, mut state, config, wake, inbox,
+            { mut state, mut view => dashboard_draw(mut state, mut view) },
+            { mut state, move msg =>
+                let action = dashboard_event(mut state, msg, slot)
+                if msg is .SampleReady {
+                    sync_freshness(mut state, timer, timer_changes, action, false)
+                } else { action }
+            },
+            { mut state, event, _ =>
+                let previous = state.settings.rate
+                let action = dashboard_key(mut state, event, slot, changes)
+                if previous != state.settings.rate {
+                    sync_freshness(mut state, timer, timer_changes, action, true)
+                } else { action }
+            },
+        )
+        std.sync.Channel.close(changes)
+        std.sync.Channel.close(timer_changes)
+        std.tasks.Task.join_ok(move task)
+        std.tasks.Task.join_ok(move freshness)
+        if status == 0 { 0 } else { 1 }
+    }
+}
+
+priv fn sync_freshness(mut state: Dashboard, timer: std.sync.Mutex<u64>,
+    changes: std.sync.Channel<()>, action: tui.Action, rate_changed: bool,
+) -> tui.Action needs { std.sys.Clock } {
+    let redraw = update_freshness(mut state, std.sys.Clock.now(), rate_changed)
+    arm_freshness(timer, changes, if state.timed_out { 0 } else { state.fresh_until })
+    if redraw { .Redraw } else { action }
+}
+
+priv fn notify_dashboard(inbox: std.sync.Channel<DashboardEvent>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    if inbox.try_send(.SampleReady).is_ok() { let _ = waker.wake() }
+}
+
+priv fn dashboard_event(mut state: Dashboard, msg: DashboardEvent, slot: std.sync.Mutex<Exchange>) -> tui.Action {
+    match msg {
+        .SampleReady => {
+            let pending = take_delivery(slot)
+            let .Some(delivery) = move pending else { return .None }
+            if consume_delivery(mut state, move delivery) { .Redraw } else { .None }
+        }
+        .Dismiss => {
+            state.overlay = .None
+            .Redraw
+        }
+        .Help => {
+            state.overlay = .Help
+            .Redraw
+        }
+    }
+}
+
+priv fn dashboard_key(mut state: Dashboard, event: terminal.Event, slot: std.sync.Mutex<Exchange>,
+    changes: std.sync.Channel<()>,
+) -> tui.Action {
+    if tui.matches_chord(tui.chord('q', 0), event) ||
+        tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), event) { return .Quit }
+    let .Key { code, kind, mods, .. } = event else { return .None }
+    if kind == terminal.KEY_RELEASE || mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER) != 0 {
+        return .None
+    }
+    if state.overlay == .Help {
+        state.overlay = .None
+        return .Redraw
+    }
+    if state.overlay == .Rate {
+        if code == 'x' || code == terminal.KEY_ESCAPE {
+            state.overlay = .None
+        } else if code == '+' || code == '=' || code == '-' {
+            let rate = change_rate(state.settings.rate, code != '-')
+            if rate == state.settings.rate { return .None }
+            state.settings.rate = rate
+            change_settings(slot, changes, state.settings)
+        } else {
+            return .None
+        }
+        return .Redraw
+    }
+    match code {
+        '?' => state.overlay = .Help
+        'f' => state.overlay = .Rate
+        ' ' => {
+            if state.snapshot.is_none() { return .None }
+            state.paused = !state.paused
+            state.break_history = true
+        }
+        'p' => {
+            state.expanded = !state.expanded
+            state.offset = 0
+        }
+        'c' | 'm' => {
+            state.sort = if code == 'c' { .Cpu } else { .Memory }
+            state.offset = 0
+            rank_processes(mut state)
+        }
+        key if key == 'j' || key == 'k' || key == terminal.KEY_DOWN || key == terminal.KEY_UP => {
+            if state.visible_rows == 0 { return .None }
+            let offset = process_offset(state)
+            state.offset = if code == 'j' || code == terminal.KEY_DOWN {
+                std.num.min(offset + 1, counter_delta(state.ranked.len(), state.visible_rows))
+            } else {
+                counter_delta(offset, 1)
+            }
+            if offset == state.offset { return .None }
+        }
+        'd' | 't' if state.demo => {
+            if code == 'd' {
+                state.settings.scenario = match state.settings.scenario {
+                    .Everyday => .CpuLoad
+                    .CpuLoad => .MemoryPressure
+                    .MemoryPressure => .Everyday
+                }
+            } else {
+                state.settings.topology = match state.settings.topology {
+                    .ThreeTiers => .EfficiencyPerformance
+                    .EfficiencyPerformance => .PerformanceSuper
+                    .PerformanceSuper => .ThreeTiers
+                }
+            }
+            state.settings.revision += 1
+            change_settings(slot, changes, state.settings)
+        }
+        _ => return .None
+    }
+    .Redraw
+}

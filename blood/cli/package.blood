@@ -1,0 +1,18 @@
+Package {
+    name: "mactop.cli"
+    entry: "mactop.main"
+    caps: [.Clock, .Env, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Scheduler]
+    deps: [
+        Dep { name: "mactop.core", caps: [.Clock], allow_ffi: true }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["mt_write_sample", "isatty"]
+        macos: Link {
+            c_sources: ["output.c"]
+            frameworks: ["CoreFoundation", "IOKit"]
+            libs: ["IOReport"]
+        }
+    }
+}

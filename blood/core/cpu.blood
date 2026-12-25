@@ -1,0 +1,193 @@
+namespace mactop
+
+priv struct TierSpec {
+    kind: TierKind
+    count: u64
+    family: str
+    frequencies: Vec<f64>
+}
+
+@derive(Copy, Eq, Ord)
+priv struct CoreOrder {
+    die: u32
+    cluster: u32
+    core: u32
+}
+
+priv struct Residency {
+    name: str
+    order: CoreOrder
+    active: f64 = 0.0
+    total: f64 = 0.0
+    weighted: f64 = 0.0
+    active_states: u64 = 0
+}
+
+priv fn add_residency(mut core: Residency, state: str, ticks: i64, frequencies: [f64]) fails { SampleError } {
+    if ticks < 0 { fail .Invalid { message: "CPU residency counter reset" } }
+    let residency = ticks.to_f64()
+    core.total += residency
+    if state == "IDLE" || state == "DOWN" { return }
+    if !state.starts_with("V") || !state.contains("P") {
+        fail .Invalid { message: "unsupported CPU state $state" }
+    }
+    core.active += residency
+    if core.active_states < frequencies.len {
+        core.weighted += residency * frequencies[core.active_states]
+    }
+    core.active_states += 1
+}
+
+priv fn tier_reading(tier: TierSpec, mut cores: Vec<Residency>) -> CpuTier fails { SampleError } {
+    if cores.len() != tier.count {
+        fail .Invalid { message: "${tier.family}: expected ${tier.count} core channels, received ${cores.len()}" }
+    }
+    cores.sort_by { (a: Residency, b: Residency) -> Ordering =>
+        let order = a.order.cmp(b.order)
+        if order == .Equal { a.name.cmp(b.name) } else { order }
+    }
+    let percentages = Vec.with_capacity<f64>(tier.count)
+    let total_active: f64 = 0.0
+    let weighted: f64 = 0.0
+    let clocks_match = true
+    for i in 0..cores.len() {
+        let core = cores[i]
+        if i > 0 && cores[i - 1].name == core.name {
+            fail .Invalid { message: "duplicate native CPU channel ${core.name}" }
+        }
+        if core.total <= 0.0 { fail .Invalid { message: "CPU residency interval unavailable" } }
+        percentages.push(std.f64.clamp(100.0 * core.active / core.total, 0.0, 100.0))
+        total_active += core.active
+        weighted += core.weighted
+        clocks_match = clocks_match && core.active_states == tier.frequencies.len()
+    }
+    let max_frequency_ghz: Option<f64> = if tier.frequencies.is_empty() {
+        .None
+    } else {
+        .Some(tier.frequencies[tier.frequencies.len() - 1])
+    }
+    let frequency_ghz: Option<f64> = match max_frequency_ghz {
+        // A weighted average is bounded by the table even under rounding.
+        .Some(max) if clocks_match && total_active > 0.0 => .Some(std.f64.min(weighted / total_active, max))
+        _ => .None
+    }
+    CpuTier { kind: tier.kind, cores: percentages, frequency_ghz, max_frequency_ghz }
+}
+
+priv fn cpu_tiers() -> Vec<TierSpec> needs { Darwin, std.mem.Arena } fails { SampleError } {
+    let count = sysctl_u32(c"hw.nperflevels", "hw.nperflevels")?.to_u64()
+    let tiers = Vec.with_capacity<TierSpec>(3)
+    for i in 0..count {
+        let level = count - i - 1
+        let name_key = "hw.perflevel$level.name"
+        let count_key = "hw.perflevel$level.physicalcpu"
+        let name_c = std.ffi.CStr.from_str(name_key) catch {
+            std.Malformed { .. } => fail .Invalid { message: "invalid CPU tier key" }
+        }
+        let count_c = std.ffi.CStr.from_str(count_key) catch {
+            std.Malformed { .. } => fail .Invalid { message: "invalid CPU core-count key" }
+        }
+        let name = sysctl_text(name_c, name_key)?
+        let cores = sysctl_u32(count_c, count_key)?.to_u64()
+        if cores == 0 { continue }
+        let kind = match name {
+            "Efficiency" => TierKind.Efficiency
+            "Performance" => TierKind.Performance
+            "Super" => TierKind.Super
+            _ => fail .Invalid { message: "unsupported CPU tier $name" }
+        }
+        for tier in tiers {
+            if tier.kind == kind { fail .Invalid { message: "duplicate CPU tier $name" } }
+        }
+        tiers.push(TierSpec { kind, count: cores, family: "", frequencies: [] })
+    }
+    if tiers.is_empty() { fail .Invalid { message: "no CPU tiers discovered" } }
+    let (low, high) = dvfs_tables()
+    route_tiers(mut tiers, move low, move high)
+    tiers
+}
+
+priv fn route_tiers(mut tiers: Vec<TierSpec>, move low: Vec<f64>, move high: Vec<f64>) {
+    let has_super = false
+    for tier in tiers { has_super = has_super || tier.kind == .Super }
+    let length = tiers.len()
+    for tier in mut tiers {
+        tier.family = match tier.kind {
+            .Efficiency => "ECPU"
+            .Performance if has_super => "MCPU"
+            .Performance | .Super => "PCPU"
+        }
+    }
+    // The middle tier on a three-tier chip has no verified table.
+    if length > 1 { tiers[0].frequencies = move low }
+    tiers[length - 1].frequencies = move high
+}
+
+priv fn number_or_zero(s: str) -> u32 {
+    let number = std.num.parse_u64(s) ?? 0
+    if number > std.u32.MAX.to_u64() { 0 } else { number.to_u32() }
+}
+
+priv fn core_order(name: str, family: str) -> CoreOrder {
+    let die: u32 = 0
+    if name.starts_with("DIE_") {
+        let rest = name[4..]
+        die = number_or_zero(rest[0..(rest.find("_") ?? rest.len())])
+    }
+    let start = (name.find(family) ?? 0) + family.len()
+    let suffix = name[start..]
+    if (try suffix.find("_CPU")) is .Ok(split) {
+        return CoreOrder {
+            die,
+            cluster: number_or_zero(suffix[0..split]),
+            core: number_or_zero(suffix[(split + 4)..]),
+        }
+    }
+    CoreOrder { die, cluster: 0, core: number_or_zero(suffix) }
+}
+
+priv fn channel_tier(name: str, tiers: [TierSpec]) -> Option<u64> {
+    for i in 0..tiers.len {
+        if name.contains(tiers[i].family) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn read_cpu(handle: std.ffi.Ptr<u8>, tiers: [TierSpec]) -> Vec<CpuTier> needs { Darwin } fails { SampleError } {
+    defer Darwin.cpu_release_delta(handle)
+    let channels = count_or_error(Darwin.cpu_capture(handle), "IOReport CPU sample delta")?
+    let grouped = Vec.with_capacity<Vec<Residency>>(tiers.len)
+    for tier in tiers { grouped.push(Vec.with_capacity(tier.count)) }
+    let text: [u8; 512] = [0; 512]
+    for i in 0..channels {
+        let index = i.to_u32()
+        let len = count_or_error(Darwin.cpu_channel_name(handle, index, mut text), "IOReport channel name")?
+        let name = std.text.from_utf8_slice(text[0..len]) catch {
+            std.Malformed { .. } => fail .Invalid { message: "invalid UTF-8 in IOReport channel name" }
+        }
+        let .Some(tier_index) = channel_tier(name, tiers) else { continue }
+        let tier = tiers[tier_index]
+        let count = Darwin.cpu_state_count(handle, index)
+        if count < 1 || count > 128 {
+            fail .Invalid { message: "unsupported CPU state count $count in $name" }
+        }
+        let order = core_order(name, tier.family)
+        let core = Residency { name, order }
+        for j in 0..count.to_u64() {
+            let state = j.to_i32()
+            let len = count_or_error(Darwin.cpu_state_name(handle, index, state, mut text), "IOReport state name")?
+            let state_name = std.text.from_utf8_slice(text[0..len]) catch {
+                std.Malformed { .. } => fail .Invalid { message: "invalid UTF-8 in IOReport state name" }
+            }
+            add_residency(mut core, state_name, Darwin.cpu_residency(handle, index, state), tier.frequencies)?
+        }
+        grouped[tier_index].push(move core)
+    }
+    let readings = Vec.with_capacity<CpuTier>(tiers.len)
+    let i: u64 = 0
+    for cores in move grouped {
+        readings.push(tier_reading(tiers[i], mut cores)?)
+        i += 1
+    }
+    readings
+}
