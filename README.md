@@ -10,7 +10,7 @@ Personal project, shared as-is. No support or maintenance commitments.
 
 **Menu bar**
 
-<img src="docs/menubar.png" alt="mactop CPU/MEM menu-bar badges and CPU popover with sample data" width="338">
+<img src="docs/menubar.png" alt="mactop CPU and memory pressure badges and CPU popover with sample data" width="338">
 
 ## Run
 
@@ -33,8 +33,9 @@ Also requires Swift 6.2+ (Xcode or Command Line Tools).
 ./scripts/run-app
 ```
 
-Separate CPU and MEM items open detail popovers. Both interfaces use the same
-Blood collector. See the [development notes](docs/DEVELOPMENT.md#native-app).
+Separate CPU activity and memory pressure items open detail popovers. Both
+interfaces use the same Blood collector. See the
+[development notes](docs/DEVELOPMENT.md#native-app).
 
 ## License
 

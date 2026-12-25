@@ -129,7 +129,8 @@ The build script links `target/blood-bridge/libmactop.a` into Swift and produces
 an ad-hoc-signed `macos/.build/Mactop.app`. Left-click CPU or MEM for details;
 right-click either to choose 0.2, 0.5, 1, 2, or 4 Hz, or Quit. The selection
 controls the shared sampler, applies to both items, and lasts for the current
-run (default: 1 Hz). MEM reports in-use RAM, not a pressure percentage.
+run (default: 1 Hz). MEM reports the same memory pressure percentage as the
+popover, which also shows RAM in use.
 
 The 312 pt popovers omit redundant titles and lead with CPU activity or in-use
 memory percentage. CPU places its fixed 60-second trend beside the reading,

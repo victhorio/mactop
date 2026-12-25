@@ -46,7 +46,7 @@ final class MetricStatusItem: NSObject, NSPopoverDelegate {
       "Click for details. Right-click for update frequency or quit.")
     observation = store.$state.map { state in
       let value = state.reading.map {
-        panel == .cpu ? $0.snapshot.cpuPercent : $0.snapshot.memory.usedPercent
+        panel == .cpu ? $0.snapshot.cpuPercent : $0.snapshot.memory.pressurePercent
       }
       return StatusReading(percentage: value.map { Int($0.rounded()) }, stale: state.isStale)
     }
@@ -142,7 +142,7 @@ final class MetricStatusItem: NSObject, NSPopoverDelegate {
     let image = renderer.nsImage
     image?.isTemplate = true
     statusItem.button?.image = image
-    let metric = panel == .cpu ? "CPU active" : "RAM in use"
+    let metric = panel == .cpu ? "CPU active" : "Memory pressure"
     let mode = store.isDemo ? "mactop · Sample data" : "mactop"
     let suffix = reading.stale && reading.percentage != nil ? " (last reading)" : ""
     let description =

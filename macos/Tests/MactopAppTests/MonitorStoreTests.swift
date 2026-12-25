@@ -77,24 +77,31 @@ import Testing
   let cpuImage = try #require(cpu.statusItem.button?.image)
   let memoryImage = try #require(memory.statusItem.button?.image)
   #expect(cpu.statusItem.button?.toolTip?.contains("20%") == true)
-  #expect(memory.statusItem.button?.toolTip?.contains("40%") == true)
+  #expect(memory.statusItem.button?.toolTip?.contains("Memory pressure: 20%") == true)
 
-  store.accept(historyUpdate(time: 1, sequence: 1, active: 20.4))
+  store.accept(historyUpdate(time: 1, sequence: 1, active: 20.4, appMemory: 7))
   store.setFrequency(.four)
   #expect(cpu.statusItem.button?.image === cpuImage)
   #expect(memory.statusItem.button?.image === memoryImage)
-  store.accept(historyUpdate(time: 2, sequence: 2, active: 20.6))
+  store.accept(historyUpdate(time: 2, sequence: 2, active: 20.6, appMemory: 7))
   #expect(cpu.statusItem.button?.image !== cpuImage)
   #expect(cpu.statusItem.button?.toolTip?.contains("21%") == true)
   #expect(memory.statusItem.button?.image === memoryImage)
 
+  store.accept(historyUpdate(time: 3, sequence: 3, active: 20.6, appMemory: 7, pressurePercent: 39))
+  let pressureImage = try #require(memory.statusItem.button?.image)
+  #expect(pressureImage !== memoryImage)
+  #expect(memory.statusItem.button?.toolTip?.contains("Memory pressure: 39%") == true)
+  #expect(memory.statusItem.button?.accessibilityLabel() == memory.statusItem.button?.toolTip)
+
   store.fail("Interrupted")
   let staleImage = try #require(cpu.statusItem.button?.image)
   #expect(cpu.statusItem.button?.toolTip?.contains("last reading") == true)
-  #expect(memory.statusItem.button?.image !== memoryImage)
+  #expect(memory.statusItem.button?.image !== pressureImage)
+  #expect(memory.statusItem.button?.toolTip?.contains("39% (last reading)") == true)
   store.fail("Interrupted")
   #expect(cpu.statusItem.button?.image === staleImage)
-  store.accept(historyUpdate(time: 3, sequence: 3, active: 20.6))
+  store.accept(historyUpdate(time: 4, sequence: 4, active: 20.6, appMemory: 7, pressurePercent: 39))
   #expect(cpu.statusItem.button?.image !== staleImage)
   #expect(cpu.statusItem.button?.toolTip?.contains("last reading") == false)
 }
@@ -254,7 +261,8 @@ import Testing
 }
 
 private func historyUpdate(
-  time: Double, sequence: UInt64, active: Double = 20, reset: Bool = false, delayed: Bool = false
+  time: Double, sequence: UInt64, active: Double = 20, reset: Bool = false, delayed: Bool = false,
+  appMemory: UInt64 = 5, pressurePercent: Double = 20
 ) -> MetricsUpdate {
   MetricsUpdate(
     snapshot: MetricsSnapshot(
@@ -263,8 +271,8 @@ private func historyUpdate(
         CpuTier(kind: .performance, cores: [active], frequencyGHz: nil, maxFrequencyGHz: nil)
       ],
       memory: Memory(
-        app: 5, wired: 2, compressed: 1, cached: 7, free: 5,
-        swapUsed: 0, swapAllocated: 0, pressure: .normal, pressurePercent: 20,
+        app: appMemory, wired: 2, compressed: 1, cached: 7, free: 5,
+        swapUsed: 0, swapAllocated: 0, pressure: .normal, pressurePercent: pressurePercent,
         swapInBytesPerSecond: 0, swapOutBytesPerSecond: 0), processes: []),
     time: time, sequence: sequence, reset: reset, delayed: delayed)
 }
