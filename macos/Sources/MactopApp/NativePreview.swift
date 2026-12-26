@@ -72,16 +72,17 @@
           let populatedSize = window.frame.size
           print("\(panel.rawValue): \(populatedSize), \(item.statusItem.button?.toolTip ?? "")")
           for entry in status.items {
-            guard let image = entry.statusItem.button?.image?.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: image),
-              let data = bitmap.representation(using: .png, properties: [:])
+            guard let button = entry.statusItem.button,
+              let bitmap = button.bitmapImageRepForCachingDisplay(in: button.bounds)
             else { throw CollectionPreviewError("Could not capture the status-item image.") }
-            try data.write(to: URL(fileURLWithPath: stem + "-\(entry.panel.rawValue)-badge.png"))
-            if let button = entry.statusItem.button {
-              print(
-                "\(entry.panel.rawValue) badge: \(button.bounds), image \(button.cell!.imageRect(forBounds: button.bounds))"
-              )
+            button.cacheDisplay(in: button.bounds, to: bitmap)
+            guard let data = bitmap.representation(using: .png, properties: [:]) else {
+              throw CollectionPreviewError("Could not encode the status-item image.")
             }
+            try data.write(to: URL(fileURLWithPath: stem + "-\(entry.panel.rawValue)-badge.png"))
+            print(
+              "\(entry.panel.rawValue) badge: \(button.bounds), "
+                + "\(button.effectiveAppearance.name.rawValue)")
           }
 
           if arguments.contains("--capture-menu") {

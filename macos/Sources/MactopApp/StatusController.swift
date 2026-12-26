@@ -20,9 +20,10 @@ final class StatusController {
 @MainActor
 final class MetricStatusItem: NSObject, NSPopoverDelegate {
   let panel: MetricPanel
-  let statusItem = NSStatusBar.system.statusItem(withLength: 36)
+  let statusItem = NSStatusBar.system.statusItem(withLength: 30)
   let popover = NSPopover()
   private let store: MonitorStore
+  private let badge: MetricBadgeView
   private var observation: AnyCancellable?
   private var outsideClickMonitor: AnyCancellable?
   private struct StatusReading: Equatable {
@@ -33,17 +34,22 @@ final class MetricStatusItem: NSObject, NSPopoverDelegate {
   init(panel: MetricPanel, store: MonitorStore) {
     self.panel = panel
     self.store = store
+    badge = MetricBadgeView(label: panel.menuLabel)
     super.init()
     statusItem.autosaveName = "mactop.\(panel.rawValue)"
-    statusItem.button?.target = self
-    statusItem.button?.action = #selector(clicked)
-    statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+    if let button = statusItem.button {
+      button.target = self
+      button.action = #selector(clicked)
+      button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+      button.setAccessibilityHelp("Click for details. Right-click for update frequency or quit.")
+      badge.frame = button.bounds
+      badge.autoresizingMask = [.width, .height]
+      button.addSubview(badge)
+    }
     popover.behavior = .transient
     popover.delegate = self
     popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     popover.contentViewController = PanelViewController(store: store, panel: panel)
-    statusItem.button?.setAccessibilityHelp(
-      "Click for details. Right-click for update frequency or quit.")
     observation = store.$state.map { state in
       let value = state.reading.map {
         panel == .cpu ? $0.snapshot.cpuPercent : $0.snapshot.memory.pressurePercent
@@ -129,19 +135,7 @@ final class MetricStatusItem: NSObject, NSPopoverDelegate {
   }
 
   private func update(_ reading: StatusReading) {
-    let label = VStack(spacing: 0) {
-      Text(panel.menuLabel).font(.system(size: 9, weight: .medium))
-      Text(reading.percentage.map { "\($0)%" } ?? "—")
-        .font(.system(size: 11, weight: .medium)).monospacedDigit()
-    }
-    .foregroundStyle(.black)
-    .opacity(reading.stale ? 0.45 : 1)
-    .frame(width: 34, height: 22)
-    let renderer = ImageRenderer(content: label)
-    renderer.scale = 2
-    let image = renderer.nsImage
-    image?.isTemplate = true
-    statusItem.button?.image = image
+    badge.update(percentage: reading.percentage, stale: reading.stale)
     let metric = panel == .cpu ? "CPU active" : "Memory pressure"
     let mode = store.isDemo ? "mactop · Sample data" : "mactop"
     let suffix = reading.stale && reading.percentage != nil ? " (last reading)" : ""
@@ -149,6 +143,75 @@ final class MetricStatusItem: NSObject, NSPopoverDelegate {
       "\(mode) · \(metric): \(reading.percentage.map { "\($0)%" } ?? "unavailable")\(suffix)"
     statusItem.button?.toolTip = description
     statusItem.button?.setAccessibilityLabel(description)
+  }
+}
+
+@MainActor
+private final class MetricBadgeView: NSView {
+  private let label: String
+  private var percentage: Int?
+  private var stale = false
+
+  init(label: String) {
+    self.label = label
+    super.init(frame: .zero)
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+  override func viewDidChangeEffectiveAppearance() {
+    super.viewDidChangeEffectiveAppearance()
+    needsDisplay = true
+  }
+
+  func update(percentage: Int?, stale: Bool) {
+    self.percentage = percentage
+    self.stale = stale
+    needsDisplay = true
+  }
+
+  override func draw(_ dirtyRect: NSRect) {
+    let center = NSPoint(x: bounds.midX, y: bounds.midY)
+    let opacity: CGFloat = stale ? 0.45 : 1
+    drawArc(
+      center: center, fraction: 1, color: NSColor.labelColor.withAlphaComponent(0.19 * opacity))
+    if let percentage, percentage > 0 {
+      drawArc(
+        center: center, fraction: CGFloat(min(percentage, 100)) / 100,
+        color: NSColor.systemBlue.withAlphaComponent(opacity))
+    }
+    let numberFont: NSFont =
+      percentage == 100
+      ? .systemFont(ofSize: 10, weight: .semibold, width: .condensed)
+      : .monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+    drawText(
+      percentage.map { String($0) } ?? "—",
+      centeredAt: NSPoint(x: center.x, y: center.y + 1),
+      font: numberFont,
+      color: NSColor.labelColor.withAlphaComponent(opacity))
+    drawText(
+      label, centeredAt: NSPoint(x: center.x, y: center.y - 7),
+      font: .systemFont(ofSize: 7, weight: .semibold),
+      color: NSColor.labelColor.withAlphaComponent(0.75 * opacity))
+  }
+
+  private func drawArc(center: NSPoint, fraction: CGFloat, color: NSColor) {
+    let arc = NSBezierPath()
+    arc.appendArc(
+      withCenter: center, radius: 10, startAngle: 200, endAngle: 200 - 220 * fraction,
+      clockwise: true)
+    arc.lineWidth = 1.75
+    arc.lineCapStyle = .round
+    color.setStroke()
+    arc.stroke()
+  }
+
+  private func drawText(_ text: String, centeredAt center: NSPoint, font: NSFont, color: NSColor) {
+    let text = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
+    let size = text.size()
+    text.draw(at: NSPoint(x: center.x - size.width / 2, y: center.y - size.height / 2))
   }
 }
 

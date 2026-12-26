@@ -63,7 +63,14 @@ import Testing
   withExtendedLifetime((changes, readings)) {}
 }
 
-@Test @MainActor func statusItemsUpdateOnlyWhenTheirDisplayedValuesChange() throws {
+@Test @MainActor func statusItemsReflectRoundedPercentagesAndStaleness() throws {
+  func badgeImage(_ item: MetricStatusItem) throws -> Data {
+    let button = try #require(item.statusItem.button)
+    let bitmap = try #require(button.bitmapImageRepForCachingDisplay(in: button.bounds))
+    button.cacheDisplay(in: button.bounds, to: bitmap)
+    return try #require(bitmap.representation(using: .png, properties: [:]))
+  }
+
   _ = NSApplication.shared
   let store = MonitorStore(demo: true)
   let cpu = MetricStatusItem(panel: .cpu, store: store)
@@ -74,35 +81,37 @@ import Testing
   }
   #expect(cpu.statusItem.button?.toolTip?.contains("unavailable") == true)
   store.accept(historyUpdate(time: 0, sequence: 0, active: 20.1, reset: true))
-  let cpuImage = try #require(cpu.statusItem.button?.image)
-  let memoryImage = try #require(memory.statusItem.button?.image)
+  let cpuImage = try badgeImage(cpu)
+  let memoryImage = try badgeImage(memory)
   #expect(cpu.statusItem.button?.toolTip?.contains("20%") == true)
   #expect(memory.statusItem.button?.toolTip?.contains("Memory pressure: 20%") == true)
 
   store.accept(historyUpdate(time: 1, sequence: 1, active: 20.4, appMemory: 7))
   store.setFrequency(.four)
-  #expect(cpu.statusItem.button?.image === cpuImage)
-  #expect(memory.statusItem.button?.image === memoryImage)
+  #expect(try badgeImage(cpu) == cpuImage)
+  #expect(try badgeImage(memory) == memoryImage)
   store.accept(historyUpdate(time: 2, sequence: 2, active: 20.6, appMemory: 7))
-  #expect(cpu.statusItem.button?.image !== cpuImage)
+  let nextCPUImage = try badgeImage(cpu)
+  #expect(nextCPUImage != cpuImage)
   #expect(cpu.statusItem.button?.toolTip?.contains("21%") == true)
-  #expect(memory.statusItem.button?.image === memoryImage)
+  #expect(try badgeImage(memory) == memoryImage)
 
   store.accept(historyUpdate(time: 3, sequence: 3, active: 20.6, appMemory: 7, pressurePercent: 39))
-  let pressureImage = try #require(memory.statusItem.button?.image)
-  #expect(pressureImage !== memoryImage)
+  let pressureImage = try badgeImage(memory)
+  #expect(pressureImage != memoryImage)
   #expect(memory.statusItem.button?.toolTip?.contains("Memory pressure: 39%") == true)
   #expect(memory.statusItem.button?.accessibilityLabel() == memory.statusItem.button?.toolTip)
 
   store.fail("Interrupted")
-  let staleImage = try #require(cpu.statusItem.button?.image)
+  let staleImage = try badgeImage(cpu)
+  #expect(staleImage != nextCPUImage)
   #expect(cpu.statusItem.button?.toolTip?.contains("last reading") == true)
-  #expect(memory.statusItem.button?.image !== pressureImage)
+  #expect(try badgeImage(memory) != pressureImage)
   #expect(memory.statusItem.button?.toolTip?.contains("39% (last reading)") == true)
   store.fail("Interrupted")
-  #expect(cpu.statusItem.button?.image === staleImage)
+  #expect(try badgeImage(cpu) == staleImage)
   store.accept(historyUpdate(time: 4, sequence: 4, active: 20.6, appMemory: 7, pressurePercent: 39))
-  #expect(cpu.statusItem.button?.image !== staleImage)
+  #expect(try badgeImage(cpu) == nextCPUImage)
   #expect(cpu.statusItem.button?.toolTip?.contains("last reading") == false)
 }
 
